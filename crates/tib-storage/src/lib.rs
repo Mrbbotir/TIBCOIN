@@ -616,11 +616,46 @@ fn revert_block_utxos_in_map(
 mod tests {
     use super::*;
     use tempfile::tempdir;
-    use tib_consensus::{next_target_lwma, verify_native_pow};
+    use tib_consensus::{
+        aux_merkle_slot_index, compute_aux_merkle_root_from_branch, next_target_lwma,
+        next_target_lwma_for_proof, verify_native_pow, AuxPowCommitment, QtcExternalVerifier,
+    };
     use tib_crypto::MlDsaKeypair;
     use tib_primitives::{
-        genesis_block, ConsensusProof, Network, Nonce64, Transaction, BLOCK_VERSION_V1,
+        genesis_block, ConsensusProof, Network, Nonce64, QtcAuxPowProof, Transaction,
+        BLOCK_VERSION_V1,
     };
+
+    struct MockQtcVerifier;
+
+    impl QtcExternalVerifier for MockQtcVerifier {
+        fn verify_and_hash_qtc_pre_header(
+            &self,
+            _qtc_pre_header_bytes: &[u8],
+            _expected_extrinsics_root: &Hash256,
+        ) -> Result<[u8; 32], tib_consensus::ConsensusError> {
+            Ok([0x42; 32])
+        }
+
+        fn verify_qtc_extrinsic_trie_proof(
+            &self,
+            _extrinsics_root: &Hash256,
+            _extrinsic_index: u32,
+            _extrinsic_bytes: &[u8],
+            _trie_proof: &[Vec<u8>],
+        ) -> Result<(), tib_consensus::ConsensusError> {
+            Ok(())
+        }
+
+        fn verify_qtc_qpow(
+            &self,
+            _qtc_pre_hash: [u8; 32],
+            _qtc_nonce: &Nonce64,
+            _tib_target: U256,
+        ) -> Result<(), tib_consensus::ConsensusError> {
+            Ok(())
+        }
+    }
 
     fn mine_child(
         store: &ChainStore,
@@ -661,6 +696,58 @@ mod tests {
             }
         }
         blk
+    }
+
+    fn mine_auxpow_child(
+        store: &ChainStore,
+        parent: &Block,
+        miner: Hash256,
+        params: &ConsensusParams,
+        tag: &[u8],
+    ) -> Block {
+        let height = parent.header.height + 1;
+        let recent = store
+            .get_ancestor_headers(&parent.hash(), params.lwma_window + 2)
+            .unwrap();
+        let target = next_target_lwma_for_proof(params, &recent, Some(true));
+        let cb = Transaction::new_coinbase(height, params.block_subsidy(height), miner, tag);
+        let merkle = tib_crypto::compute_merkle_root(&[cb.txid()]);
+        let mut header = BlockHeader {
+            version: BLOCK_VERSION_V1,
+            chain_id: params.network.chain_id(),
+            height,
+            parent_hash: parent.hash(),
+            tx_merkle_root: merkle,
+            state_root: Hash256::ZERO,
+            timestamp: parent.header.timestamp + params.target_block_time_secs,
+            target,
+            consensus_proof: ConsensusProof::NativePow {
+                nonce: Nonce64::ZERO,
+            },
+        };
+        let slot = aux_merkle_slot_index(header.chain_id, 9, 1);
+        let aux_root = compute_aux_merkle_root_from_branch(header.pre_hash(), &[], slot);
+        let commitment = AuxPowCommitment {
+            aux_merkle_root: aux_root,
+            aux_merkle_size: 1,
+            aux_merkle_nonce: 9,
+        };
+        let extrinsic = commitment.encode().to_vec();
+        header.consensus_proof = ConsensusProof::QtcAuxPow(QtcAuxPowProof {
+            qtc_pre_header_bytes: vec![1, 2, 3],
+            qtc_extrinsics_root: Hash256::new([3u8; 32]),
+            qtc_nonce: Nonce64::from_u64(42),
+            qtc_commitment_extrinsic: extrinsic,
+            qtc_extrinsic_trie_proof: vec![vec![1, 2, 3]],
+            qtc_extrinsic_index: 1,
+            aux_merkle_branch: vec![],
+            aux_merkle_size: 1,
+            aux_merkle_nonce: 9,
+        });
+        Block {
+            header,
+            transactions: vec![cb],
+        }
     }
 
     #[test]
@@ -705,5 +792,39 @@ mod tests {
         assert_eq!(store.tip_height().unwrap(), 2);
         assert_eq!(store.list_utxos_for_address(&miner_a).unwrap().len(), 0);
         assert_eq!(store.list_utxos_for_address(&miner_b).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reorg_chooses_heavier_fork_across_native_and_auxpow() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("chain.redb");
+        let params = ConsensusParams::for_network(Network::Regtest);
+        let genesis = genesis_block(Network::Regtest, params.max_target);
+        let store = ChainStore::open(&db_path, &genesis).unwrap();
+        let native_miner = MlDsaKeypair::generate().unwrap().pubkey_hash();
+        let aux_miner = MlDsaKeypair::generate().unwrap().pubkey_hash();
+        let now = genesis.header.timestamp + 3600;
+
+        let native_a1 = mine_child(&store, &genesis, native_miner, &params, b"native");
+        store.process_block(native_a1, &params, now, None).unwrap();
+
+        let aux_b1 = mine_auxpow_child(&store, &genesis, aux_miner, &params, b"aux-1");
+        let out_b1 = store
+            .process_block(aux_b1.clone(), &params, now, Some(&MockQtcVerifier))
+            .unwrap();
+        assert!(matches!(
+            out_b1,
+            BlockInsertOutcome::StoredSideBranch { height: 1, .. }
+        ));
+
+        let aux_b2 = mine_auxpow_child(&store, &aux_b1, aux_miner, &params, b"aux-2");
+        let out_b2 = store
+            .process_block(aux_b2.clone(), &params, now, Some(&MockQtcVerifier))
+            .unwrap();
+        assert!(matches!(
+            out_b2,
+            BlockInsertOutcome::Reorganized { new_height: 2, .. }
+        ));
+        assert_eq!(store.tip_hash().unwrap(), aux_b2.hash());
     }
 }

@@ -22,7 +22,12 @@ pub struct ConsensusParams {
     pub max_block_weight: usize,
     /// Maximum future timestamp drift allowed relative to local wall clock (seconds).
     pub max_future_drift_secs: u64,
-    /// Block height at which Hybrid Quantus AuxPoW activates (`None` in MVP).
+    /// Block height at which Hybrid Quantus AuxPoW activates.
+    ///
+    /// Regtest enables it immediately at height 1. Testnet and Mainnet remain
+    /// disabled until their respective activation heights are configured.
+    /// Changing this field is a consensus/configuration change and requires
+    /// coordinating all node operators before it is used on a live network.
     pub auxpow_activation_height: Option<u64>,
 }
 
@@ -63,7 +68,7 @@ impl ConsensusParams {
                 coinbase_maturity: 2,
                 max_block_weight: 8_000_000,
                 max_future_drift_secs: 2 * 60 * 60,
-                auxpow_activation_height: None,
+                auxpow_activation_height: Some(1),
             },
         }
     }

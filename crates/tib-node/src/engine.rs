@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tib_consensus::{next_target_lwma, ConsensusParams};
+use tib_consensus::{next_target_lwma_for_proof, ConsensusParams, QuantusVerifier};
 use tib_crypto::{compute_merkle_root, Hash256};
 use tib_mempool::{Mempool, MempoolError};
 use tib_network::{ChainService, P2pNode, PeerSummary};
@@ -33,6 +33,7 @@ pub struct NodeEngine {
     pub params: ConsensusParams,
     pub store: Arc<ChainStore>,
     pub mempool: Arc<Mutex<Mempool>>,
+    qtc_verifier: QuantusVerifier,
     p2p: RwLock<Option<P2pNode>>,
 }
 
@@ -45,6 +46,7 @@ impl NodeEngine {
             params,
             store,
             mempool: Arc::new(Mutex::new(Mempool::new())),
+            qtc_verifier: QuantusVerifier,
             p2p: RwLock::new(None),
         }))
     }
@@ -70,7 +72,7 @@ impl NodeEngine {
         let recent = self
             .store
             .get_ancestor_headers(&tip.hash(), window_needed)?;
-        let target = next_target_lwma(&self.params, &recent);
+        let target = next_target_lwma_for_proof(&self.params, &recent, Some(false));
 
         // Reserve 10,000 weight units for coinbase transaction overhead.
         let tx_budget = self.params.max_block_weight.saturating_sub(10_000);
@@ -124,9 +126,9 @@ impl NodeEngine {
         broadcast: bool,
     ) -> Result<BlockInsertOutcome, NodeError> {
         let now = current_unix_secs();
-        let outcome = self
-            .store
-            .process_block(block.clone(), &self.params, now, None)?;
+        let outcome =
+            self.store
+                .process_block(block.clone(), &self.params, now, Some(&self.qtc_verifier))?;
 
         match &outcome {
             BlockInsertOutcome::ExtendedCanonical {

@@ -28,6 +28,36 @@ fn mine_block(mut block: Block) -> Block {
     unreachable!()
 }
 
+#[test]
+fn stale_native_template_is_not_the_new_canonical_tip() {
+    let dir = tempdir().unwrap();
+    let engine = NodeEngine::open(dir.path().join("node.redb"), Network::Regtest).unwrap();
+    let alice = MlDsaKeypair::generate().unwrap();
+    let bob = MlDsaKeypair::generate().unwrap();
+
+    let stale_template = engine.build_block_template(alice.pubkey_hash()).unwrap();
+    let stale_block = mine_block(stale_template);
+    let canonical_template = engine.build_block_template(bob.pubkey_hash()).unwrap();
+    let canonical_block = mine_block(canonical_template);
+
+    let canonical_outcome = engine
+        .process_local_or_remote_block(canonical_block.clone(), false)
+        .unwrap();
+    assert!(matches!(
+        canonical_outcome,
+        BlockInsertOutcome::ExtendedCanonical { new_height: 1, .. }
+    ));
+
+    let stale_outcome = engine
+        .process_local_or_remote_block(stale_block, false)
+        .unwrap();
+    assert!(matches!(
+        stale_outcome,
+        BlockInsertOutcome::StoredSideBranch { height: 1, .. }
+    ));
+    assert_eq!(engine.store.tip_hash().unwrap(), canonical_block.hash());
+}
+
 #[tokio::test]
 async fn test_full_mining_mldsa_transaction_and_persistence_lifecycle() {
     let dir = tempdir().unwrap();

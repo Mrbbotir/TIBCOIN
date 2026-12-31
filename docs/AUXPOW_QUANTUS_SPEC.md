@@ -5,6 +5,21 @@
 1. Quantus permits an extrinsic carrying >= 48 arbitrary bytes (e.g. `frame_system::Call::remark`) in its `BaseCallFilter`, OR permits an extra `DigestItem::Other` in the header.
 2. Quantus computes `qtc_pre_hash` over header fields including `extrinsics_root` (excluding `Seal`), and `qpow_math::is_valid_nonce(block_hash, nonce, difficulty)` is stateless.
 
+## Activation Policy
+
+`ConsensusParams::auxpow_activation_height` is a network-specific consensus
+configuration:
+
+- Regtest activates Hybrid AuxPoW at height 1 for local and integration testing.
+- Testnet remains disabled (`None`) until its activation height is coordinated
+  and documented for all testnet operators.
+- Mainnet remains disabled (`None`) until an activation height is selected and
+  coordinated with the network's full release process.
+
+Native and AuxPoW blocks use independent LWMA target schedules. A node must
+accept the configured activation height and the concrete `QuantusVerifier`
+before it can validate `QtcAuxPow` blocks.
+
 **Why Quantus's Runtime API lacks an AuxPoW argument (and why that is expected):**
 In AuxPoW, the parent chain (Quantus) never knows about or validates child chains. All AuxPoW verification executes exclusively inside **TIBCOIN nodes** (`tib-consensus::pow::verify_qtc_auxpow`).
 

@@ -94,3 +94,57 @@ pub fn median_time_past(recent_headers: &[BlockHeader]) -> u64 {
     times.sort_unstable();
     times[times.len() / 2]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tib_primitives::{Nonce64, QtcAuxPowProof};
+
+    fn header(height: u64, timestamp: u64, target: U256, proof_kind: bool) -> BlockHeader {
+        let proof = if proof_kind {
+            ConsensusProof::QtcAuxPow(QtcAuxPowProof {
+                qtc_pre_header_bytes: vec![],
+                qtc_extrinsics_root: tib_crypto::Hash256::ZERO,
+                qtc_nonce: Nonce64::ZERO,
+                qtc_commitment_extrinsic: vec![],
+                qtc_extrinsic_trie_proof: vec![],
+                qtc_extrinsic_index: 0,
+                aux_merkle_branch: vec![],
+                aux_merkle_size: 1,
+                aux_merkle_nonce: 0,
+            })
+        } else {
+            ConsensusProof::NativePow {
+                nonce: Nonce64::ZERO,
+            }
+        };
+        BlockHeader {
+            version: 1,
+            chain_id: 1,
+            height,
+            parent_hash: tib_crypto::Hash256::ZERO,
+            tx_merkle_root: tib_crypto::Hash256::ZERO,
+            state_root: tib_crypto::Hash256::ZERO,
+            timestamp,
+            target,
+            consensus_proof: proof,
+        }
+    }
+
+    #[test]
+    fn tracks_native_and_auxpow_targets_independently() {
+        let params = ConsensusParams::for_network(tib_primitives::Network::Regtest);
+        let start_target = U256::target_with_leading_zero_bits(12);
+        let mut headers = Vec::new();
+        for i in 0..=params.lwma_window as u64 {
+            headers.push(header(i, 1_700_000_000 + i, start_target, false));
+            headers.push(header(i, 1_700_000_000 + i * 6, start_target, true));
+        }
+
+        let native = next_target_lwma_for_proof(&params, &headers, Some(false));
+        let auxpow = next_target_lwma_for_proof(&params, &headers, Some(true));
+
+        assert!(native < start_target);
+        assert!(auxpow > start_target);
+    }
+}
