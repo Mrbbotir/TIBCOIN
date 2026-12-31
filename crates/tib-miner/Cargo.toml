@@ -1,0 +1,18 @@
+[package]
+name = "tib-miner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tib-consensus.workspace = true
+tib-crypto.workspace = true
+tib-node.workspace = true
+tib-primitives.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

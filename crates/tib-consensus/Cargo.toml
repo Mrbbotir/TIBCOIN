@@ -1,0 +1,11 @@
+[package]
+name = "tib-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tib-crypto.workspace = true
+tib-primitives.workspace = true

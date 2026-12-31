@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.redb
+*.db
+wallet*.json
+.DS_Store

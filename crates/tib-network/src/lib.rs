@@ -1,0 +1,439 @@
+//! Independent async Tokio P2P networking layer for TIBCOIN.
+//!
+//! Features:
+//! - Network Magic & Chain ID handshake isolation
+//! - Peer discovery (`GetPeers` / `Peers`)
+//! - Block & Transaction gossip with deduplication
+//! - Initial Block Download (IBD) sync via height-range block batches
+
+pub mod protocol;
+
+pub use protocol::{P2pMessage, MAX_FRAME_LEN, PROTOCOL_VERSION};
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use thiserror::Error;
+use tib_crypto::Hash256;
+use tib_primitives::{Block, Network, Transaction};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, RwLock};
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Error)]
+pub enum NetworkError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("wire serialization error: {0}")]
+    Codec(#[from] bincode::Error),
+
+    #[error("frame exceeds maximum size ({0} bytes)")]
+    FrameTooLarge(usize),
+
+    #[error("handshake failed: {0}")]
+    HandshakeFailed(String),
+}
+
+/// Callbacks provided by the node engine to handle incoming P2P events and serve chain data.
+pub trait ChainService: Send + Sync + 'static {
+    fn best_tip(&self) -> (u64, Hash256);
+    fn get_block(&self, hash: &Hash256) -> Option<Block>;
+    fn get_blocks_from_height(&self, start_height: u64, limit: u32) -> Vec<Block>;
+    fn on_received_block(&self, block: Block) -> bool;
+    fn on_received_tx(&self, tx: Transaction) -> bool;
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerSummary {
+    pub addr: String,
+    pub best_height: u64,
+}
+
+struct PeerHandle {
+    listen_addr: String,
+    best_height: u64,
+    tx: mpsc::Sender<P2pMessage>,
+}
+
+/// Thread-safe handle to the TIBCOIN P2P node.
+#[derive(Clone)]
+pub struct P2pNode {
+    network: Network,
+    listen_addr: Arc<RwLock<String>>,
+    peers: Arc<RwLock<HashMap<String, PeerHandle>>>,
+    seen_blocks: Arc<RwLock<HashSet<Hash256>>>,
+    seen_txs: Arc<RwLock<HashSet<Hash256>>>,
+    chain: Arc<dyn ChainService>,
+}
+
+impl P2pNode {
+    pub fn new(network: Network, listen_addr: String, chain: Arc<dyn ChainService>) -> Self {
+        Self {
+            network,
+            listen_addr: Arc::new(RwLock::new(listen_addr)),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            seen_blocks: Arc::new(RwLock::new(HashSet::new())),
+            seen_txs: Arc::new(RwLock::new(HashSet::new())),
+            chain,
+        }
+    }
+
+    /// Starts listening for incoming TCP P2P connections and returns the bound local `SocketAddr`.
+    pub async fn start_listener(&self, bind_addr: &str) -> Result<SocketAddr, NetworkError> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        *self.listen_addr.write().await = local_addr.to_string();
+        info!(addr = %local_addr, "TIBCOIN P2P listener started");
+
+        let node = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, remote)) => {
+                        let n = node.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = n.handle_connection(stream, remote.to_string()).await {
+                                debug!(peer = %remote, error = %e, "inbound peer closed");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "P2P accept error");
+                    }
+                }
+            }
+        });
+
+        Ok(local_addr)
+    }
+
+    /// Initiates an outbound P2P connection to `peer_addr` (e.g. `"127.0.0.1:9333"`).
+    pub async fn connect_peer(&self, peer_addr: String) -> Result<(), NetworkError> {
+        let my_addr = self.listen_addr.read().await.clone();
+        if peer_addr == my_addr {
+            return Ok(());
+        }
+        if self.peers.read().await.contains_key(&peer_addr) {
+            return Ok(());
+        }
+
+        let stream = TcpStream::connect(&peer_addr).await?;
+        let node = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = node.handle_connection(stream, peer_addr.clone()).await {
+                debug!(peer = %peer_addr, error = %e, "outbound peer closed");
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn connected_peers(&self) -> Vec<PeerSummary> {
+        self.peers
+            .read()
+            .await
+            .values()
+            .map(|p| PeerSummary {
+                addr: p.listen_addr.clone(),
+                best_height: p.best_height,
+            })
+            .collect()
+    }
+
+    /// Broadcasts a new block to all connected peers (with gossip deduplication).
+    pub async fn broadcast_block(&self, block: Block) {
+        let hash = block.hash();
+        {
+            let mut seen = self.seen_blocks.write().await;
+            seen.insert(hash);
+        }
+        let msg = P2pMessage::Block(block);
+        let senders: Vec<mpsc::Sender<P2pMessage>> = self
+            .peers
+            .read()
+            .await
+            .values()
+            .map(|p| p.tx.clone())
+            .collect();
+        for tx in senders {
+            let _ = tx.send(msg.clone()).await;
+        }
+    }
+
+    /// Broadcasts a validated transaction to all connected peers.
+    pub async fn broadcast_tx(&self, transaction: Transaction) {
+        let txid = transaction.txid();
+        {
+            let mut seen = self.seen_txs.write().await;
+            seen.insert(txid);
+        }
+        let msg = P2pMessage::Tx(transaction);
+        let senders: Vec<mpsc::Sender<P2pMessage>> = self
+            .peers
+            .read()
+            .await
+            .values()
+            .map(|p| p.tx.clone())
+            .collect();
+        for tx in senders {
+            let _ = tx.send(msg.clone()).await;
+        }
+    }
+
+    async fn handle_connection(
+        &self,
+        mut stream: TcpStream,
+        remote_label: String,
+    ) -> Result<(), NetworkError> {
+        let (my_height, my_hash) = self.chain.best_tip();
+        let my_listen = self.listen_addr.read().await.clone();
+
+        // Exchange Hello handshake concurrently.
+        let hello = P2pMessage::Hello {
+            magic: self.network.magic_bytes(),
+            chain_id: self.network.chain_id(),
+            protocol_version: PROTOCOL_VERSION,
+            listen_addr: my_listen.clone(),
+            best_height: my_height,
+            best_hash: my_hash,
+        };
+        write_frame(&mut stream, &hello).await?;
+
+        let peer_hello = read_frame(&mut stream).await?;
+        let (peer_listen, peer_height) = match peer_hello {
+            P2pMessage::Hello {
+                magic,
+                chain_id,
+                protocol_version,
+                listen_addr,
+                best_height,
+                ..
+            } => {
+                if magic != self.network.magic_bytes() || chain_id != self.network.chain_id() {
+                    return Err(NetworkError::HandshakeFailed(
+                        "network magic or chain_id mismatch".into(),
+                    ));
+                }
+                if protocol_version != PROTOCOL_VERSION {
+                    return Err(NetworkError::HandshakeFailed(format!(
+                        "unsupported protocol version {protocol_version}"
+                    )));
+                }
+                (listen_addr, best_height)
+            }
+            _ => {
+                return Err(NetworkError::HandshakeFailed(
+                    "expected Hello as first frame".into(),
+                ));
+            }
+        };
+
+        let peer_key = if peer_listen.is_empty() {
+            remote_label
+        } else {
+            peer_listen.clone()
+        };
+
+        let (tx_out, mut rx_out) = mpsc::channel::<P2pMessage>(128);
+        {
+            let mut peers = self.peers.write().await;
+            peers.insert(
+                peer_key.clone(),
+                PeerHandle {
+                    listen_addr: peer_key.clone(),
+                    best_height: peer_height,
+                    tx: tx_out.clone(),
+                },
+            );
+        }
+        info!(peer = %peer_key, peer_height, "P2P peer connected");
+
+        // Trigger Initial Block Download if peer has a longer chain.
+        if peer_height > my_height {
+            let _ = tx_out
+                .send(P2pMessage::GetBlocksFromHeight {
+                    start_height: my_height + 1,
+                    limit: 64,
+                })
+                .await;
+        }
+        let _ = tx_out.send(P2pMessage::GetPeers).await;
+
+        let (mut reader, mut writer) = stream.into_split();
+
+        let write_task = tokio::spawn(async move {
+            while let Some(msg) = rx_out.recv().await {
+                if write_frame(&mut writer, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let read_res = loop {
+            match read_frame(&mut reader).await {
+                Ok(msg) => {
+                    self.handle_message(&peer_key, &tx_out, msg).await;
+                }
+                Err(e) => break Err(e),
+            }
+        };
+
+        write_task.abort();
+        self.peers.write().await.remove(&peer_key);
+        read_res
+    }
+
+    async fn handle_message(
+        &self,
+        peer_key: &str,
+        tx_out: &mpsc::Sender<P2pMessage>,
+        msg: P2pMessage,
+    ) {
+        match msg {
+            P2pMessage::Hello { .. } => {}
+            P2pMessage::Ping(nonce) => {
+                let _ = tx_out.send(P2pMessage::Pong(nonce)).await;
+            }
+            P2pMessage::Pong(_) => {}
+            P2pMessage::GetPeers => {
+                let addrs: Vec<String> = self
+                    .peers
+                    .read()
+                    .await
+                    .keys()
+                    .filter(|k| k.as_str() != peer_key)
+                    .cloned()
+                    .collect();
+                let _ = tx_out.send(P2pMessage::Peers(addrs)).await;
+            }
+            P2pMessage::Peers(addrs) => {
+                for addr in addrs {
+                    let _ = self.connect_peer(addr).await;
+                }
+            }
+            P2pMessage::InvBlock { hash, .. } => {
+                if self.chain.get_block(&hash).is_none() {
+                    let _ = tx_out.send(P2pMessage::GetBlock(hash)).await;
+                }
+            }
+            P2pMessage::GetBlock(hash) => {
+                if let Some(block) = self.chain.get_block(&hash) {
+                    let _ = tx_out.send(P2pMessage::Block(block)).await;
+                }
+            }
+            P2pMessage::GetBlocksFromHeight {
+                start_height,
+                limit,
+            } => {
+                let capped = limit.min(128);
+                let blocks = self.chain.get_blocks_from_height(start_height, capped);
+                let _ = tx_out.send(P2pMessage::BlockBatch(blocks)).await;
+            }
+            P2pMessage::Block(block) => {
+                let hash = block.hash();
+                let height = block.header.height;
+                let already_seen = {
+                    let mut seen = self.seen_blocks.write().await;
+                    !seen.insert(hash)
+                };
+                if already_seen && self.chain.get_block(&hash).is_some() {
+                    return;
+                }
+                let accepted = self.chain.on_received_block(block.clone());
+                if accepted {
+                    // Forward to other peers (gossip).
+                    let peers: Vec<(String, mpsc::Sender<P2pMessage>)> = self
+                        .peers
+                        .read()
+                        .await
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != peer_key)
+                        .map(|(k, v)| (k.clone(), v.tx.clone()))
+                        .collect();
+                    for (_, sender) in peers {
+                        let _ = sender.send(P2pMessage::Block(block.clone())).await;
+                    }
+                } else {
+                    // If parent was missing, request catch-up from our current height.
+                    let (my_height, _) = self.chain.best_tip();
+                    if height > my_height + 1 {
+                        let _ = tx_out
+                            .send(P2pMessage::GetBlocksFromHeight {
+                                start_height: my_height + 1,
+                                limit: 64,
+                            })
+                            .await;
+                    }
+                }
+            }
+            P2pMessage::BlockBatch(blocks) => {
+                if blocks.is_empty() {
+                    return;
+                }
+                let count = blocks.len();
+                let mut last_height = 0u64;
+                for block in blocks {
+                    last_height = block.header.height;
+                    let hash = block.hash();
+                    self.seen_blocks.write().await.insert(hash);
+                    let _ = self.chain.on_received_block(block);
+                }
+                if count == 64 {
+                    let _ = tx_out
+                        .send(P2pMessage::GetBlocksFromHeight {
+                            start_height: last_height + 1,
+                            limit: 64,
+                        })
+                        .await;
+                }
+            }
+            P2pMessage::Tx(tx) => {
+                let txid = tx.txid();
+                let is_new = self.seen_txs.write().await.insert(txid);
+                if !is_new {
+                    return;
+                }
+                if self.chain.on_received_tx(tx.clone()) {
+                    let peers: Vec<mpsc::Sender<P2pMessage>> = self
+                        .peers
+                        .read()
+                        .await
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != peer_key)
+                        .map(|(_, v)| v.tx.clone())
+                        .collect();
+                    for sender in peers {
+                        let _ = sender.send(P2pMessage::Tx(tx.clone())).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn write_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    msg: &P2pMessage,
+) -> Result<(), NetworkError> {
+    let payload = bincode::serialize(msg)?;
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(NetworkError::FrameTooLarge(payload.len()));
+    }
+    writer.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<P2pMessage, NetworkError> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(NetworkError::FrameTooLarge(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(bincode::deserialize(&buf)?)
+}

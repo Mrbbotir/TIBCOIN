@@ -1,0 +1,17 @@
+[package]
+name = "tib-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode.workspace = true
+redb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tib-consensus.workspace = true
+tib-crypto.workspace = true
+tib-primitives.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
