@@ -208,10 +208,8 @@ pub fn verify_qtc_auxpow(
     )?;
 
     // 4. Verify QTC pre-seal header and derive qtc_pre_hash.
-    let qtc_pre_hash = external.verify_and_hash_qtc_pre_header(
-        &proof.qtc_pre_header_bytes,
-        &proof.qtc_extrinsics_root,
-    )?;
+    let qtc_pre_hash = external
+        .verify_and_hash_qtc_pre_header(&proof.qtc_pre_header_bytes, &proof.qtc_extrinsics_root)?;
 
     // 5. Verify QPoW satisfies TIBCOIN's target difficulty (independent of QTC's target).
     external.verify_qtc_qpow(qtc_pre_hash, &proof.qtc_nonce, header.target)

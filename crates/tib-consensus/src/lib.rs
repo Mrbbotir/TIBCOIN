@@ -11,9 +11,9 @@ pub use difficulty::{median_time_past, next_target_lwma};
 pub use error::ConsensusError;
 pub use params::ConsensusParams;
 pub use pow::{
-    aux_merkle_slot_index, compute_aux_merkle_root_from_branch, native_pow_hash,
-    verify_header_pow, verify_native_pow, verify_qtc_auxpow, AuxPowCommitment,
-    QtcExternalVerifier, MAX_AUXPOW_PROOF_BYTES, TIB_AUXPOW_MAGIC,
+    aux_merkle_slot_index, compute_aux_merkle_root_from_branch, native_pow_hash, verify_header_pow,
+    verify_native_pow, verify_qtc_auxpow, AuxPowCommitment, QtcExternalVerifier,
+    MAX_AUXPOW_PROOF_BYTES, TIB_AUXPOW_MAGIC,
 };
 pub use validator::{
     validate_block, validate_header, validate_transaction, UtxoView, ValidatedBlock, ValidatedTx,
@@ -47,8 +47,7 @@ mod tests {
         let params = ConsensusParams::for_network(Network::Regtest);
         let mut fast_headers = Vec::new();
         let mut slow_headers = Vec::new();
-        let mut ts_fast = 1_700_000_000u64;
-        let mut ts_slow = 1_700_000_000u64;
+        let base_timestamp = 1_700_000_000u64;
         let start_target = U256::target_with_leading_zero_bits(12);
 
         for h in 0..=(params.lwma_window as u64) {
@@ -59,7 +58,7 @@ mod tests {
                 parent_hash: Hash256::ZERO,
                 tx_merkle_root: Hash256::ZERO,
                 state_root: Hash256::ZERO,
-                timestamp: ts_fast,
+                timestamp: base_timestamp + h,
                 target: start_target,
                 consensus_proof: ConsensusProof::NativePow {
                     nonce: Nonce64::ZERO,
@@ -72,20 +71,24 @@ mod tests {
                 parent_hash: Hash256::ZERO,
                 tx_merkle_root: Hash256::ZERO,
                 state_root: Hash256::ZERO,
-                timestamp: ts_slow,
+                timestamp: base_timestamp + (h * 6),
                 target: start_target,
                 consensus_proof: ConsensusProof::NativePow {
                     nonce: Nonce64::ZERO,
                 },
             });
-            ts_fast += 1; // faster than 2s target
-            ts_slow += 6; // slower than 2s target
         }
 
         let next_fast = next_target_lwma(&params, &fast_headers);
         let next_slow = next_target_lwma(&params, &slow_headers);
-        assert!(next_fast < start_target, "fast blocks should lower target (harder)");
-        assert!(next_slow > start_target, "slow blocks should raise target (easier)");
+        assert!(
+            next_fast < start_target,
+            "fast blocks should lower target (harder)"
+        );
+        assert!(
+            next_slow > start_target,
+            "slow blocks should raise target (easier)"
+        );
     }
 
     #[test]
@@ -159,7 +162,7 @@ mod tests {
         let res = validate_block(
             &blk1,
             &genesis.header,
-            &[genesis.header.clone()],
+            std::slice::from_ref(&genesis.header),
             &HashMap::new(),
             &params,
             genesis.header.timestamp + 100,
@@ -167,6 +170,95 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.coinbase_reward, 50 * COIN);
+    }
+
+    #[test]
+    fn block_timestamp_rejects_too_old_and_too_far_in_the_future() {
+        let params = ConsensusParams::for_network(Network::Regtest);
+        let genesis = genesis_block(Network::Regtest, params.max_target);
+        let now = genesis.header.timestamp + 1_000;
+        let mut header = BlockHeader {
+            version: BLOCK_VERSION_V1,
+            chain_id: Network::Regtest.chain_id(),
+            height: 1,
+            parent_hash: genesis.hash(),
+            tx_merkle_root: Hash256::ZERO,
+            state_root: Hash256::ZERO,
+            timestamp: genesis.header.timestamp + 1,
+            target: params.max_target,
+            consensus_proof: ConsensusProof::NativePow {
+                nonce: Nonce64::ZERO,
+            },
+        };
+
+        header.timestamp = genesis.header.timestamp;
+        assert!(matches!(
+            validate_header(
+                &header,
+                &genesis.header,
+                std::slice::from_ref(&genesis.header),
+                &params,
+                now,
+                None
+            ),
+            Err(ConsensusError::TimestampTooOld { .. })
+        ));
+
+        header.timestamp = now.saturating_add(params.max_future_drift_secs.saturating_add(1));
+        assert!(matches!(
+            validate_header(
+                &header,
+                &genesis.header,
+                std::slice::from_ref(&genesis.header),
+                &params,
+                now,
+                None
+            ),
+            Err(ConsensusError::TimestampTooFarInFuture { .. })
+        ));
+    }
+
+    #[test]
+    fn block_validation_rejects_excessive_coinbase_reward() {
+        let params = ConsensusParams::for_network(Network::Regtest);
+        let genesis = genesis_block(Network::Regtest, params.max_target);
+        let miner = MlDsaKeypair::generate().unwrap();
+        let excessive = Transaction::new_coinbase(
+            1,
+            params.block_subsidy(1).saturating_add(COIN),
+            miner.pubkey_hash(),
+            b"excessive",
+        );
+        let mut block = Block {
+            header: BlockHeader {
+                version: BLOCK_VERSION_V1,
+                chain_id: Network::Regtest.chain_id(),
+                height: 1,
+                parent_hash: genesis.hash(),
+                tx_merkle_root: tib_crypto::compute_merkle_root(&[excessive.txid()]),
+                state_root: Hash256::ZERO,
+                timestamp: genesis.header.timestamp + 2,
+                target: params.max_target,
+                consensus_proof: ConsensusProof::NativePow {
+                    nonce: Nonce64::ZERO,
+                },
+            },
+            transactions: vec![excessive],
+        };
+        mine_native(&mut block);
+
+        assert!(matches!(
+            validate_block(
+                &block,
+                &genesis.header,
+                std::slice::from_ref(&genesis.header),
+                &HashMap::new(),
+                &params,
+                genesis.header.timestamp + 100,
+                None
+            ),
+            Err(ConsensusError::ExcessiveCoinbaseReward { .. })
+        ));
     }
 
     struct MockQtcVerifier;

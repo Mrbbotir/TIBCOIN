@@ -12,15 +12,16 @@
 //!    - If `achieved_difficulty >= D_TIB`: assemble `QtcAuxPowProof` (with Substrate Patricia
 //!      Trie proof for the `remark` extrinsic) and submit to `tib-node` via `submitblock`.
 
-use tib_consensus::{
-    aux_merkle_slot_index, compute_aux_merkle_root_from_branch, AuxPowCommitment,
-};
+use tib_consensus::{aux_merkle_slot_index, compute_aux_merkle_root_from_branch, AuxPowCommitment};
 use tib_crypto::Hash256;
 use tib_primitives::{Block, Nonce64, QtcAuxPowProof};
 
 /// Assembles a single-chain (`merkle_size = 1`) Quantus `System::remark` commitment payload
 /// for a candidate TIBCOIN block.
-pub fn build_single_chain_commitment(tib_block: &Block, merkle_nonce: u32) -> (AuxPowCommitment, [u8; 48]) {
+pub fn build_single_chain_commitment(
+    tib_block: &Block,
+    merkle_nonce: u32,
+) -> (AuxPowCommitment, [u8; 48]) {
     let pre_hash = tib_block.header.pre_hash();
     let slot = aux_merkle_slot_index(tib_block.header.chain_id, merkle_nonce, 1);
     let aux_merkle_root = compute_aux_merkle_root_from_branch(pre_hash, &[], slot);

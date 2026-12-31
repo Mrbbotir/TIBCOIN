@@ -45,7 +45,9 @@ pub fn next_target_lwma(params: &ConsensusParams, recent_headers: &[BlockHeader]
     let k_u64 = k.min(u64::MAX as u128) as u64;
     let clamped_u64 = clamped.min(u64::MAX as u128) as u64;
 
-    let next = sum_target_div.div_u64(k_u64).saturating_mul_u64(clamped_u64);
+    let next = sum_target_div
+        .div_u64(k_u64)
+        .saturating_mul_u64(clamped_u64);
     if next.is_zero() {
         U256::ONE
     } else if next > params.max_target {

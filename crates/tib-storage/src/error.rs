@@ -6,7 +6,7 @@ pub enum StorageError {
     Database(#[from] redb::DatabaseError),
 
     #[error("transaction error: {0}")]
-    Transaction(#[from] redb::TransactionError),
+    Transaction(#[source] Box<redb::TransactionError>),
 
     #[error("table error: {0}")]
     Table(#[from] redb::TableError),
@@ -25,4 +25,10 @@ pub enum StorageError {
 
     #[error("corrupted chain state: {0}")]
     Corrupted(String),
+}
+
+impl From<redb::TransactionError> for StorageError {
+    fn from(error: redb::TransactionError) -> Self {
+        Self::Transaction(Box::new(error))
+    }
 }

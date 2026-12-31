@@ -23,17 +23,23 @@ pub enum P2pMessage {
     /// Response carrying known peer listen addresses.
     Peers(Vec<String>),
     /// Announce a newly mined/validated block hash and height.
-    InvBlock { hash: Hash256, height: u64 },
+    InvBlock {
+        hash: Hash256,
+        height: u64,
+    },
     /// Request a full block by hash.
     GetBlock(Hash256),
     /// Request blocks sequentially starting from `start_height` up to `limit` (IBD sync).
-    GetBlocksFromHeight { start_height: u64, limit: u32 },
+    GetBlocksFromHeight {
+        start_height: u64,
+        limit: u32,
+    },
     /// Deliver a full block.
-    Block(Block),
+    Block(Box<Block>),
     /// Deliver a batch of sequential blocks (response to `GetBlocksFromHeight`).
     BlockBatch(Vec<Block>),
     /// Announce/gossip a validated transaction.
-    Tx(Transaction),
+    Tx(Box<Transaction>),
     /// Liveness check.
     Ping(u64),
     Pong(u64),

@@ -6,7 +6,11 @@ use tib_primitives::Network;
 use tracing::info;
 
 #[derive(Debug, Parser)]
-#[command(name = "tib-node", version, about = "TIBCOIN independent post-quantum full node")]
+#[command(
+    name = "tib-node",
+    version,
+    about = "TIBCOIN independent post-quantum full node"
+)]
 struct Cli {
     /// Network environment: mainnet, testnet, or regtest
     #[arg(long, default_value = "testnet")]

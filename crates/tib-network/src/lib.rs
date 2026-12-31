@@ -111,20 +111,39 @@ impl P2pNode {
 
     /// Initiates an outbound P2P connection to `peer_addr` (e.g. `"127.0.0.1:9333"`).
     pub async fn connect_peer(&self, peer_addr: String) -> Result<(), NetworkError> {
-        let my_addr = self.listen_addr.read().await.clone();
+        let my_addr = {
+            let listen_addr = self.listen_addr.read().await;
+            listen_addr.clone()
+        };
         if peer_addr == my_addr {
             return Ok(());
         }
-        if self.peers.read().await.contains_key(&peer_addr) {
+        let already_connected = {
+            let peers = self.peers.read().await;
+            peers.contains_key(&peer_addr)
+        };
+        if already_connected {
             return Ok(());
         }
 
-        let stream = TcpStream::connect(&peer_addr).await?;
         let node = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = node.handle_connection(stream, peer_addr.clone()).await {
-                debug!(peer = %peer_addr, error = %e, "outbound peer closed");
-            }
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to create P2P connection runtime");
+            runtime.block_on(async move {
+                let stream = match TcpStream::connect(&peer_addr).await {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        debug!(peer = %peer_addr, error = %error, "outbound P2P connection failed");
+                        return;
+                    }
+                };
+                if let Err(e) = node.handle_connection(stream, peer_addr.clone()).await {
+                    debug!(peer = %peer_addr, error = %e, "outbound peer closed");
+                }
+            });
         });
         Ok(())
     }
@@ -148,7 +167,7 @@ impl P2pNode {
             let mut seen = self.seen_blocks.write().await;
             seen.insert(hash);
         }
-        let msg = P2pMessage::Block(block);
+        let msg = P2pMessage::Block(Box::new(block));
         let senders: Vec<mpsc::Sender<P2pMessage>> = self
             .peers
             .read()
@@ -168,7 +187,7 @@ impl P2pNode {
             let mut seen = self.seen_txs.write().await;
             seen.insert(txid);
         }
-        let msg = P2pMessage::Tx(transaction);
+        let msg = P2pMessage::Tx(Box::new(transaction));
         let senders: Vec<mpsc::Sender<P2pMessage>> = self
             .peers
             .read()
@@ -187,7 +206,10 @@ impl P2pNode {
         remote_label: String,
     ) -> Result<(), NetworkError> {
         let (my_height, my_hash) = self.chain.best_tip();
-        let my_listen = self.listen_addr.read().await.clone();
+        let my_listen = {
+            let listen_addr = self.listen_addr.read().await;
+            listen_addr.clone()
+        };
 
         // Exchange Hello handshake concurrently.
         let hello = P2pMessage::Hello {
@@ -237,8 +259,7 @@ impl P2pNode {
 
         let (tx_out, mut rx_out) = mpsc::channel::<P2pMessage>(128);
         {
-            let mut peers = self.peers.write().await;
-            peers.insert(
+            self.peers.write().await.insert(
                 peer_key.clone(),
                 PeerHandle {
                     listen_addr: peer_key.clone(),
@@ -297,19 +318,28 @@ impl P2pNode {
             }
             P2pMessage::Pong(_) => {}
             P2pMessage::GetPeers => {
-                let addrs: Vec<String> = self
-                    .peers
-                    .read()
-                    .await
-                    .keys()
-                    .filter(|k| k.as_str() != peer_key)
-                    .cloned()
-                    .collect();
+                let addrs: Vec<String> = {
+                    let peers = self.peers.read().await;
+                    peers
+                        .keys()
+                        .filter(|k| k.as_str() != peer_key)
+                        .cloned()
+                        .collect()
+                };
                 let _ = tx_out.send(P2pMessage::Peers(addrs)).await;
             }
             P2pMessage::Peers(addrs) => {
                 for addr in addrs {
-                    let _ = self.connect_peer(addr).await;
+                    let node = self.clone();
+                    std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("failed to create P2P discovery runtime");
+                        runtime.block_on(async move {
+                            let _ = node.connect_peer(addr).await;
+                        });
+                    });
                 }
             }
             P2pMessage::InvBlock { hash, .. } => {
@@ -319,7 +349,7 @@ impl P2pNode {
             }
             P2pMessage::GetBlock(hash) => {
                 if let Some(block) = self.chain.get_block(&hash) {
-                    let _ = tx_out.send(P2pMessage::Block(block)).await;
+                    let _ = tx_out.send(P2pMessage::Block(Box::new(block))).await;
                 }
             }
             P2pMessage::GetBlocksFromHeight {
@@ -331,11 +361,12 @@ impl P2pNode {
                 let _ = tx_out.send(P2pMessage::BlockBatch(blocks)).await;
             }
             P2pMessage::Block(block) => {
+                let block = *block;
                 let hash = block.hash();
                 let height = block.header.height;
                 let already_seen = {
-                    let mut seen = self.seen_blocks.write().await;
-                    !seen.insert(hash)
+                    let mut seen_blocks = self.seen_blocks.write().await;
+                    !seen_blocks.insert(hash)
                 };
                 if already_seen && self.chain.get_block(&hash).is_some() {
                     return;
@@ -343,16 +374,18 @@ impl P2pNode {
                 let accepted = self.chain.on_received_block(block.clone());
                 if accepted {
                     // Forward to other peers (gossip).
-                    let peers: Vec<(String, mpsc::Sender<P2pMessage>)> = self
-                        .peers
-                        .read()
-                        .await
-                        .iter()
-                        .filter(|(k, _)| k.as_str() != peer_key)
-                        .map(|(k, v)| (k.clone(), v.tx.clone()))
-                        .collect();
+                    let peers: Vec<(String, mpsc::Sender<P2pMessage>)> = {
+                        let connected = self.peers.read().await;
+                        connected
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != peer_key)
+                            .map(|(k, v)| (k.clone(), v.tx.clone()))
+                            .collect()
+                    };
                     for (_, sender) in peers {
-                        let _ = sender.send(P2pMessage::Block(block.clone())).await;
+                        let _ = sender
+                            .send(P2pMessage::Block(Box::new(block.clone())))
+                            .await;
                     }
                 } else {
                     // If parent was missing, request catch-up from our current height.
@@ -376,7 +409,10 @@ impl P2pNode {
                 for block in blocks {
                     last_height = block.header.height;
                     let hash = block.hash();
-                    self.seen_blocks.write().await.insert(hash);
+                    {
+                        let mut seen_blocks = self.seen_blocks.write().await;
+                        seen_blocks.insert(hash);
+                    }
                     let _ = self.chain.on_received_block(block);
                 }
                 if count == 64 {
@@ -389,22 +425,26 @@ impl P2pNode {
                 }
             }
             P2pMessage::Tx(tx) => {
+                let tx = *tx;
                 let txid = tx.txid();
-                let is_new = self.seen_txs.write().await.insert(txid);
+                let is_new = {
+                    let mut seen_txs = self.seen_txs.write().await;
+                    seen_txs.insert(txid)
+                };
                 if !is_new {
                     return;
                 }
                 if self.chain.on_received_tx(tx.clone()) {
-                    let peers: Vec<mpsc::Sender<P2pMessage>> = self
-                        .peers
-                        .read()
-                        .await
-                        .iter()
-                        .filter(|(k, _)| k.as_str() != peer_key)
-                        .map(|(_, v)| v.tx.clone())
-                        .collect();
+                    let peers: Vec<mpsc::Sender<P2pMessage>> = {
+                        let connected = self.peers.read().await;
+                        connected
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != peer_key)
+                            .map(|(_, v)| v.tx.clone())
+                            .collect()
+                    };
                     for sender in peers {
-                        let _ = sender.send(P2pMessage::Tx(tx.clone())).await;
+                        let _ = sender.send(P2pMessage::Tx(Box::new(tx.clone()))).await;
                     }
                 }
             }
@@ -420,7 +460,9 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(
     if payload.len() > MAX_FRAME_LEN {
         return Err(NetworkError::FrameTooLarge(payload.len()));
     }
-    writer.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+    writer
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .await?;
     writer.write_all(&payload).await?;
     writer.flush().await?;
     Ok(())

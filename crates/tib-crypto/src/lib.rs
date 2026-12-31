@@ -65,6 +65,19 @@ mod tests {
         *last = if *last == 'q' { 'p' } else { 'q' };
         let bad_addr: String = chars.into_iter().collect();
         assert!(decode_address(&bad_addr).is_err());
+
+        for malformed in [
+            "",
+            "rtib",
+            "rtib1",
+            "rtib1not-a-valid-address",
+            "rtib1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+        ] {
+            assert!(
+                decode_address(malformed).is_err(),
+                "malformed address accepted: {malformed}"
+            );
+        }
     }
 
     #[test]

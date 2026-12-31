@@ -226,7 +226,8 @@ mod tests {
             witnesses: vec![],
             shielded_bundle: None,
         };
-        tx1.sign_input(Network::Regtest.chain_id(), 0, &alice).unwrap();
+        tx1.sign_input(Network::Regtest.chain_id(), 0, &alice)
+            .unwrap();
 
         let mut tx2 = Transaction {
             version: TX_VERSION_V1,
@@ -243,7 +244,8 @@ mod tests {
             witnesses: vec![],
             shielded_bundle: None,
         };
-        tx2.sign_input(Network::Regtest.chain_id(), 0, &alice).unwrap();
+        tx2.sign_input(Network::Regtest.chain_id(), 0, &alice)
+            .unwrap();
 
         let mut pool = Mempool::new();
         pool.add_transaction(tx1, &utxos, 5, &params).unwrap();

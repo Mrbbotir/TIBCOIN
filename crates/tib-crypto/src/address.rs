@@ -43,8 +43,8 @@ fn create_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
     values.extend_from_slice(&[0u8; 6]);
     let p = polymod(&values) ^ BECH32M_CONST;
     let mut out = [0u8; 6];
-    for i in 0..6 {
-        out[i] = ((p >> (5 * (5 - i))) & 31) as u8;
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = ((p >> (5 * (5 - i))) & 31) as u8;
     }
     out
 }
@@ -55,7 +55,12 @@ fn verify_checksum(hrp: &str, data: &[u8]) -> bool {
     polymod(&values) == BECH32M_CONST
 }
 
-fn convert_bits(data: &[u8], from_bits: u32, to_bits: u32, pad: bool) -> Result<Vec<u8>, CryptoError> {
+fn convert_bits(
+    data: &[u8],
+    from_bits: u32,
+    to_bits: u32,
+    pad: bool,
+) -> Result<Vec<u8>, CryptoError> {
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     let mut ret = Vec::new();
@@ -100,7 +105,7 @@ pub fn encode_address(hrp: &str, pubkey_hash: &Hash256) -> Result<String, Crypto
     let mut encoded = String::with_capacity(hrp_lower.len() + 1 + data5.len() + 6);
     encoded.push_str(&hrp_lower);
     encoded.push('1');
-    for d in data5.into_iter().chain(checksum.into_iter()) {
+    for d in data5.into_iter().chain(checksum) {
         encoded.push(CHARSET[d as usize] as char);
     }
     Ok(encoded)
@@ -118,7 +123,9 @@ pub fn decode_address(addr: &str) -> Result<(String, u8, Hash256), CryptoError> 
         .rfind('1')
         .ok_or_else(|| CryptoError::InvalidAddress("missing separator '1'".into()))?;
     if pos == 0 || pos + 7 > lower.len() {
-        return Err(CryptoError::InvalidAddress("invalid separator position".into()));
+        return Err(CryptoError::InvalidAddress(
+            "invalid separator position".into(),
+        ));
     }
 
     let hrp = &lower[..pos];

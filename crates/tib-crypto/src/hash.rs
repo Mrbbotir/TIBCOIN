@@ -84,8 +84,7 @@ impl<'de> Deserialize<'de> for Hash256 {
                 }
 
                 fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-                    Hash256::from_slice(v)
-                        .ok_or_else(|| E::invalid_length(v.len(), &self))
+                    Hash256::from_slice(v).ok_or_else(|| E::invalid_length(v.len(), &self))
                 }
 
                 fn visit_seq<A: de::SeqAccess<'de>>(
@@ -133,7 +132,7 @@ pub fn compute_merkle_root(leaves: &[Hash256]) -> Hash256 {
         .collect();
 
     while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut i = 0;
         while i < level.len() {
             let left = level[i];

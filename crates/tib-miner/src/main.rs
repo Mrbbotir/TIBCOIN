@@ -12,7 +12,11 @@ use tib_primitives::{Block, ConsensusProof, Nonce64};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
-#[command(name = "tib-miner", version, about = "TIBCOIN public multi-threaded CPU miner")]
+#[command(
+    name = "tib-miner",
+    version,
+    about = "TIBCOIN public multi-threaded CPU miner"
+)]
 struct Cli {
     /// JSON-RPC endpoint of tib-node
     #[arg(long, default_value = "127.0.0.1:19332")]
@@ -129,16 +133,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let total_hashes = hashes.load(Ordering::Relaxed);
         let rate = (total_hashes as f64) / elapsed;
 
-        if let Some(nonce) = winning_nonce.lock().expect("winner lock").take() {
+        let winning_nonce = winning_nonce.lock().expect("winner lock").take();
+        if let Some(nonce) = winning_nonce {
             block.header.consensus_proof = ConsensusProof::NativePow { nonce };
             let block_hash = block.hash();
-            match rpc_call(
-                &cli.rpc_url,
-                "submitblock",
-                serde_json::to_value(&block)?,
-            )
-            .await
-            {
+            match rpc_call(&cli.rpc_url, "submitblock", serde_json::to_value(&block)?).await {
                 Ok(resp) => {
                     mined_count += 1;
                     info!(

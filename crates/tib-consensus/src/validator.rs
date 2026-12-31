@@ -117,7 +117,9 @@ pub fn validate_transaction<V: UtxoView>(
             .get_utxo(&input.previous_output)
             .ok_or(ConsensusError::MissingUtxo(input.previous_output))?;
 
-        if utxo.is_coinbase && spending_height < utxo.height.saturating_add(params.coinbase_maturity) {
+        if utxo.is_coinbase
+            && spending_height < utxo.height.saturating_add(params.coinbase_maturity)
+        {
             return Err(ConsensusError::ImmatureCoinbase {
                 utxo_height: utxo.height,
                 spending_height,
@@ -214,7 +216,10 @@ pub fn validate_block<V: UtxoView>(
 
     // Validate coinbase position and uniqueness.
     let coinbase = &block.transactions[0];
-    if !coinbase.is_coinbase() || !coinbase.witnesses.is_empty() || coinbase.shielded_bundle.is_some() {
+    if !coinbase.is_coinbase()
+        || !coinbase.witnesses.is_empty()
+        || coinbase.shielded_bundle.is_some()
+    {
         return Err(ConsensusError::InvalidCoinbasePosition);
     }
     if coinbase.inputs[0].coinbase_data.len() < 8 || coinbase.inputs[0].coinbase_data.len() > 100 {

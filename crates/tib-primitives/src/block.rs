@@ -223,7 +223,9 @@ impl Block {
 /// - Publicly auditable genesis message in `coinbase_data`
 pub fn genesis_block(network: Network, initial_target: U256) -> Block {
     let genesis_msg = match network {
-        Network::Mainnet => b"TIBCOIN Genesis | Fair Launch | Zero Premine | Post-Quantum ML-DSA-65".as_slice(),
+        Network::Mainnet => {
+            b"TIBCOIN Genesis | Fair Launch | Zero Premine | Post-Quantum ML-DSA-65".as_slice()
+        }
         Network::Testnet => b"TIBCOIN Testnet Genesis | Zero Premine | ML-DSA-65".as_slice(),
         Network::Regtest => b"TIBCOIN Regtest Genesis | Zero Premine | ML-DSA-65".as_slice(),
     };

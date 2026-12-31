@@ -10,7 +10,11 @@ use tib_node::{rpc_call, BalanceInfo, BlockchainInfo, UtxoItem};
 use tib_primitives::{Network, Transaction, TxInput, TxOutput, COIN, TX_VERSION_V1};
 
 #[derive(Debug, Parser)]
-#[command(name = "tib-wallet", version, about = "TIBCOIN experimental post-quantum ML-DSA-65 CLI wallet")]
+#[command(
+    name = "tib-wallet",
+    version,
+    about = "TIBCOIN experimental post-quantum ML-DSA-65 CLI wallet"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

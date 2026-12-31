@@ -140,7 +140,9 @@ async fn test_multi_node_p2p_gossip_rpc_and_ibd_sync() {
     eng_c.attach_p2p(p2p_c.clone());
 
     // Start JSON-RPC server on Node A.
-    let rpc_a = start_rpc_server("127.0.0.1:0", eng_a.clone()).await.unwrap();
+    let rpc_a = start_rpc_server("127.0.0.1:0", eng_a.clone())
+        .await
+        .unwrap();
 
     // Connect B -> A and C -> B (multi-hop gossip A -> B -> C).
     p2p_b.connect_peer(addr_a.to_string()).await.unwrap();
@@ -183,9 +185,13 @@ async fn test_multi_node_p2p_gossip_rpc_and_ibd_sync() {
     );
 
     // Verify JSON-RPC `getblockchaininfo` and `getbalance` on Node A.
-    let info_val = rpc_call(&rpc_a.to_string(), "getblockchaininfo", serde_json::json!({}))
-        .await
-        .unwrap();
+    let info_val = rpc_call(
+        &rpc_a.to_string(),
+        "getblockchaininfo",
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
     let info: BlockchainInfo = serde_json::from_value(info_val).unwrap();
     assert_eq!(info.height, 3);
     assert_eq!(info.best_block_hash, tip_a.1);

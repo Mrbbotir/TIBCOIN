@@ -67,7 +67,9 @@ impl NodeEngine {
         let tip = self.store.tip_block()?;
         let next_height = tip.header.height + 1;
         let window_needed = self.params.lwma_window.max(11) + 2;
-        let recent = self.store.get_ancestor_headers(&tip.hash(), window_needed)?;
+        let recent = self
+            .store
+            .get_ancestor_headers(&tip.hash(), window_needed)?;
         let target = next_target_lwma(&self.params, &recent);
 
         // Reserve 10,000 weight units for coinbase transaction overhead.
@@ -81,7 +83,8 @@ impl NodeEngine {
             .params
             .block_subsidy(next_height)
             .saturating_add(total_fees);
-        let coinbase = Transaction::new_coinbase(next_height, reward, miner_pubkey_hash, b"tib-mvp");
+        let coinbase =
+            Transaction::new_coinbase(next_height, reward, miner_pubkey_hash, b"tib-mvp");
 
         let mut transactions = Vec::with_capacity(1 + selected_txs.len());
         transactions.push(coinbase);
@@ -166,11 +169,7 @@ impl NodeEngine {
                     for conn in connected_blocks {
                         pool.remove_for_block(conn);
                     }
-                    pool.revalidate_after_reorg(
-                        self.store.as_ref(),
-                        new_height + 1,
-                        &self.params,
-                    );
+                    pool.revalidate_after_reorg(self.store.as_ref(), new_height + 1, &self.params);
                 }
                 warn!(
                     old_tip = %old_tip,
@@ -218,7 +217,10 @@ impl NodeEngine {
         Ok(txid)
     }
 
-    pub fn list_utxos(&self, recipient_hash: &Hash256) -> Result<Vec<(OutPoint, UtxoEntry)>, NodeError> {
+    pub fn list_utxos(
+        &self,
+        recipient_hash: &Hash256,
+    ) -> Result<Vec<(OutPoint, UtxoEntry)>, NodeError> {
         Ok(self.store.list_utxos_for_address(recipient_hash)?)
     }
 
@@ -272,12 +274,12 @@ impl ChainService for NodeEngine {
     }
 
     fn on_received_block(&self, block: Block) -> bool {
-        match self.process_local_or_remote_block(block, false) {
+        matches!(
+            self.process_local_or_remote_block(block, false),
             Ok(BlockInsertOutcome::ExtendedCanonical { .. })
-            | Ok(BlockInsertOutcome::Reorganized { .. })
-            | Ok(BlockInsertOutcome::StoredSideBranch { .. }) => true,
-            _ => false,
-        }
+                | Ok(BlockInsertOutcome::Reorganized { .. })
+                | Ok(BlockInsertOutcome::StoredSideBranch { .. })
+        )
     }
 
     fn on_received_tx(&self, tx: Transaction) -> bool {

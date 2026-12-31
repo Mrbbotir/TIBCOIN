@@ -35,10 +35,7 @@ pub enum BlockInsertOutcome {
     /// Block was already known.
     Duplicate,
     /// Block extended the active canonical chain.
-    ExtendedCanonical {
-        new_height: u64,
-        new_tip: Hash256,
-    },
+    ExtendedCanonical { new_height: u64, new_tip: Hash256 },
     /// Block triggered an atomic chain reorganization to a heavier fork.
     Reorganized {
         old_tip: Hash256,
@@ -48,10 +45,7 @@ pub enum BlockInsertOutcome {
         connected_blocks: Vec<Block>,
     },
     /// Block stored as a valid side-branch (not heavier than active tip).
-    StoredSideBranch {
-        block_hash: Hash256,
-        height: u64,
-    },
+    StoredSideBranch { block_hash: Hash256, height: u64 },
 }
 
 /// Persistent ACID blockchain store using `redb`.
@@ -455,7 +449,9 @@ impl ChainStore {
                 let dhash = disc.hash();
                 let undo_bytes = undo_table
                     .get(dhash.as_bytes().as_slice())?
-                    .ok_or_else(|| StorageError::Corrupted("missing undo for canonical block".into()))?
+                    .ok_or_else(|| {
+                        StorageError::Corrupted("missing undo for canonical block".into())
+                    })?
                     .value()
                     .to_vec();
                 let undo_rec: BlockUndo = bincode::deserialize(&undo_bytes)?;
@@ -514,9 +510,9 @@ fn apply_block_utxos_in_table(
             for input in &tx.inputs {
                 let key = bincode::serialize(&input.previous_output)?;
                 let entry: UtxoEntry = {
-                    let removed = utxos
-                        .remove(key.as_slice())?
-                        .ok_or_else(|| StorageError::Corrupted("missing UTXO during apply".into()))?;
+                    let removed = utxos.remove(key.as_slice())?.ok_or_else(|| {
+                        StorageError::Corrupted("missing UTXO during apply".into())
+                    })?;
                     bincode::deserialize(removed.value())?
                 };
                 spent_utxos.push((input.previous_output, entry));
@@ -573,9 +569,9 @@ fn apply_block_utxos_in_map(
     for tx in &block.transactions {
         if !tx.is_coinbase() {
             for input in &tx.inputs {
-                let entry = utxos
-                    .remove(&input.previous_output)
-                    .ok_or_else(|| StorageError::Corrupted("missing UTXO during sim apply".into()))?;
+                let entry = utxos.remove(&input.previous_output).ok_or_else(|| {
+                    StorageError::Corrupted("missing UTXO during sim apply".into())
+                })?;
                 spent_utxos.push((input.previous_output, entry));
             }
         }
@@ -682,19 +678,28 @@ mod tests {
         // Branch A: height 1
         let a1 = mine_child(&store, &genesis, miner_a, &params, b"branchA-1");
         let out_a1 = store.process_block(a1.clone(), &params, now, None).unwrap();
-        assert!(matches!(out_a1, BlockInsertOutcome::ExtendedCanonical { new_height: 1, .. }));
+        assert!(matches!(
+            out_a1,
+            BlockInsertOutcome::ExtendedCanonical { new_height: 1, .. }
+        ));
         assert_eq!(store.list_utxos_for_address(&miner_a).unwrap().len(), 1);
 
         // Branch B: height 1 (side branch, equal work -> stays side branch)
         let b1 = mine_child(&store, &genesis, miner_b, &params, b"branchB-1");
         let out_b1 = store.process_block(b1.clone(), &params, now, None).unwrap();
-        assert!(matches!(out_b1, BlockInsertOutcome::StoredSideBranch { height: 1, .. }));
+        assert!(matches!(
+            out_b1,
+            BlockInsertOutcome::StoredSideBranch { height: 1, .. }
+        ));
         assert_eq!(store.tip_hash().unwrap(), a1.hash());
 
         // Branch B: height 2 (heavier -> triggers atomic Reorg!)
         let b2 = mine_child(&store, &b1, miner_b, &params, b"branchB-2");
         let out_b2 = store.process_block(b2.clone(), &params, now, None).unwrap();
-        assert!(matches!(out_b2, BlockInsertOutcome::Reorganized { new_height: 2, .. }));
+        assert!(matches!(
+            out_b2,
+            BlockInsertOutcome::Reorganized { new_height: 2, .. }
+        ));
 
         assert_eq!(store.tip_hash().unwrap(), b2.hash());
         assert_eq!(store.tip_height().unwrap(), 2);

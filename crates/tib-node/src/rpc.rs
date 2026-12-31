@@ -133,10 +133,16 @@ async fn read_http_body(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
             ));
         }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"
-
-") {
-            break pos + 4;
+        let header_end = if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n")
+        {
+            pos + 4
+        } else if let Some(pos) = buf.windows(2).position(|window| window == b"\n\n") {
+            pos + 2
+        } else {
+            0
+        };
+        if header_end > 0 {
+            break header_end;
         }
         if buf.len() > 64 * 1024 {
             return Err(std::io::Error::new(
@@ -210,7 +216,11 @@ async fn dispatch_rpc(req: RpcRequest, engine: &Arc<NodeEngine>) -> RpcResponse 
                 .and_then(|opt| serde_json::to_value(opt).map_err(|e| e.to_string()))
         }
         "getblockbyheight" => {
-            let height = req.params.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let height = req
+                .params
+                .get("height")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             engine
                 .store
                 .get_block_by_height(height)
@@ -224,11 +234,7 @@ async fn dispatch_rpc(req: RpcRequest, engine: &Arc<NodeEngine>) -> RpcResponse 
                 .and_then(Value::as_str)
                 .unwrap_or("");
             parse_pubkey_hash_or_address(addr, engine.params.network.address_hrp())
-                .and_then(|pkh| {
-                    engine
-                        .build_block_template(pkh)
-                        .map_err(|e| e.to_string())
-                })
+                .and_then(|pkh| engine.build_block_template(pkh).map_err(|e| e.to_string()))
                 .and_then(|blk| serde_json::to_value(blk).map_err(|e| e.to_string()))
         }
         "submitblock" => serde_json::from_value::<Block>(req.params.clone())
@@ -336,11 +342,7 @@ fn parse_pubkey_hash_or_address(input: &str, expected_hrp: &str) -> Result<Hash2
 }
 
 /// Minimal async JSON-RPC 2.0 HTTP client shared by `tib-miner` and `tib-wallet`.
-pub async fn rpc_call(
-    host_port: &str,
-    method: &str,
-    params: Value,
-) -> Result<Value, String> {
+pub async fn rpc_call(host_port: &str, method: &str, params: Value) -> Result<Value, String> {
     let addr = host_port
         .strip_prefix("http://")
         .unwrap_or(host_port)
