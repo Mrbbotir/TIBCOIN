@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
-use tib_consensus::{validate_transaction, ConsensusError, ConsensusParams, UtxoView};
+use tib_consensus::{
+    validate_transaction, ConsensusError, ConsensusParams, StarkProofVerifier, UtxoView,
+};
 use tib_crypto::Hash256;
 use tib_primitives::{Block, OutPoint, Transaction};
 
@@ -41,6 +43,7 @@ impl MempoolEntry {
 pub struct Mempool {
     entries: HashMap<Hash256, MempoolEntry>,
     spent_outpoints: HashMap<OutPoint, Hash256>,
+    spent_nullifiers: HashMap<Hash256, Hash256>,
 }
 
 impl Mempool {
@@ -75,6 +78,7 @@ impl Mempool {
         utxos: &V,
         next_height: u64,
         params: &ConsensusParams,
+        stark_verifier: Option<&dyn StarkProofVerifier>,
     ) -> Result<Hash256, MempoolError> {
         let txid = tx.txid();
         if self.entries.contains_key(&txid) {
@@ -87,11 +91,28 @@ impl Mempool {
             }
         }
 
-        let validated = validate_transaction(&tx, utxos, next_height, params)?;
+        if let Some(bundle) = &tx.shielded_bundle {
+            if let Some(nullifier) = bundle
+                .nullifiers
+                .iter()
+                .find(|nullifier| self.spent_nullifiers.contains_key(nullifier))
+            {
+                return Err(MempoolError::Consensus(ConsensusError::DuplicateNullifier(
+                    *nullifier,
+                )));
+            }
+        }
+
+        let validated = validate_transaction(&tx, utxos, next_height, params, stark_verifier)?;
         let weight = tx.weight();
 
         for input in &tx.inputs {
             self.spent_outpoints.insert(input.previous_output, txid);
+        }
+        if let Some(bundle) = &tx.shielded_bundle {
+            for nullifier in &bundle.nullifiers {
+                self.spent_nullifiers.insert(*nullifier, txid);
+            }
         }
         self.entries.insert(
             txid,
@@ -117,6 +138,7 @@ impl Mempool {
         let mut total_fees: u64 = 0;
         let mut used_weight: usize = 0;
         let mut used_inputs: HashSet<OutPoint> = HashSet::new();
+        let mut used_nullifiers: HashSet<Hash256> = HashSet::new();
 
         for entry in list {
             if used_weight + entry.weight > max_weight {
@@ -130,8 +152,19 @@ impl Mempool {
             {
                 continue;
             }
+            if entry.tx.shielded_bundle.as_ref().is_some_and(|bundle| {
+                bundle
+                    .nullifiers
+                    .iter()
+                    .any(|nullifier| used_nullifiers.contains(nullifier))
+            }) {
+                continue;
+            }
             for input in &entry.tx.inputs {
                 used_inputs.insert(input.previous_output);
+            }
+            if let Some(bundle) = &entry.tx.shielded_bundle {
+                used_nullifiers.extend(bundle.nullifiers.iter().copied());
             }
             used_weight += entry.weight;
             total_fees = total_fees.saturating_add(entry.fee);
@@ -151,6 +184,13 @@ impl Mempool {
                     to_remove.insert(*conflicting);
                 }
             }
+            if let Some(bundle) = &tx.shielded_bundle {
+                for nullifier in &bundle.nullifiers {
+                    if let Some(conflicting) = self.spent_nullifiers.get(nullifier) {
+                        to_remove.insert(*conflicting);
+                    }
+                }
+            }
         }
         for txid in to_remove {
             self.remove_tx(&txid);
@@ -163,12 +203,14 @@ impl Mempool {
         utxos: &V,
         next_height: u64,
         params: &ConsensusParams,
+        stark_verifier: Option<&dyn StarkProofVerifier>,
     ) {
         let all: Vec<Transaction> = self.entries.values().map(|e| e.tx.clone()).collect();
         self.entries.clear();
         self.spent_outpoints.clear();
+        self.spent_nullifiers.clear();
         for tx in all {
-            let _ = self.add_transaction(tx, utxos, next_height, params);
+            let _ = self.add_transaction(tx, utxos, next_height, params, stark_verifier);
         }
     }
 
@@ -176,6 +218,11 @@ impl Mempool {
         if let Some(entry) = self.entries.remove(txid) {
             for input in &entry.tx.inputs {
                 self.spent_outpoints.remove(&input.previous_output);
+            }
+            if let Some(bundle) = &entry.tx.shielded_bundle {
+                for nullifier in &bundle.nullifiers {
+                    self.spent_nullifiers.remove(nullifier);
+                }
             }
         }
     }
@@ -248,10 +295,12 @@ mod tests {
             .unwrap();
 
         let mut pool = Mempool::new();
-        pool.add_transaction(tx1, &utxos, 5, &params).unwrap();
+        pool.add_transaction(tx1, &utxos, 5, &params, None).unwrap();
         assert_eq!(pool.len(), 1);
 
-        let err = pool.add_transaction(tx2, &utxos, 5, &params).unwrap_err();
+        let err = pool
+            .add_transaction(tx2, &utxos, 5, &params, None)
+            .unwrap_err();
         assert!(matches!(err, MempoolError::DoubleSpendConflict(_)));
     }
 }

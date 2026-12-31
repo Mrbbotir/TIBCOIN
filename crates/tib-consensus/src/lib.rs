@@ -18,7 +18,8 @@ pub use pow::{
 };
 pub use qtc::QuantusVerifier;
 pub use validator::{
-    validate_block, validate_header, validate_transaction, UtxoView, ValidatedBlock, ValidatedTx,
+    note_commitment_root, validate_block, validate_header, validate_transaction, BlockVerifiers,
+    ShieldedVerificationContext, StarkProofVerifier, UtxoView, ValidatedBlock, ValidatedTx,
 };
 
 #[cfg(test)]
@@ -28,8 +29,8 @@ mod tests {
     use tib_crypto::{blake3_hash, Hash256, MlDsaKeypair};
     use tib_primitives::{
         genesis_block, Block, BlockHeader, ConsensusProof, Network, Nonce64, OutPoint,
-        QtcAuxPowProof, Transaction, TxInput, TxOutput, UtxoEntry, BLOCK_VERSION_V1, COIN,
-        TX_VERSION_V1, U256,
+        QtcAuxPowProof, ShieldedBundleV2, Transaction, TxInput, TxOutput, UtxoEntry,
+        BLOCK_VERSION_V1, COIN, TX_VERSION_V1, TX_VERSION_V2, U256,
     };
 
     fn mine_native(block: &mut Block) {
@@ -135,11 +136,11 @@ mod tests {
             .unwrap();
 
         // Immature at height 2 (maturity = 2 -> mature at height 3)
-        let err = validate_transaction(&spend_tx, &utxos, 2, &params).unwrap_err();
+        let err = validate_transaction(&spend_tx, &utxos, 2, &params, None).unwrap_err();
         assert!(matches!(err, ConsensusError::ImmatureCoinbase { .. }));
 
         // Mature at height 3
-        let valid = validate_transaction(&spend_tx, &utxos, 3, &params).unwrap();
+        let valid = validate_transaction(&spend_tx, &utxos, 3, &params, None).unwrap();
         assert_eq!(valid.fee, COIN);
 
         // Validate full mined block at height 1
@@ -150,7 +151,7 @@ mod tests {
                 height: 1,
                 parent_hash: genesis.hash(),
                 tx_merkle_root: tib_crypto::compute_merkle_root(&[cb_tx.txid()]),
-                state_root: Hash256::ZERO,
+                state_root: note_commitment_root(&[]),
                 timestamp: genesis.header.timestamp + 2,
                 target: params.max_target,
                 consensus_proof: ConsensusProof::NativePow {
@@ -168,10 +169,26 @@ mod tests {
             &HashMap::new(),
             &params,
             genesis.header.timestamp + 100,
-            None,
+            BlockVerifiers::default(),
         )
         .unwrap();
         assert_eq!(res.coinbase_reward, 50 * COIN);
+
+        let mut wrong_state_root = blk1.clone();
+        wrong_state_root.header.state_root = Hash256::ZERO;
+        mine_native(&mut wrong_state_root);
+        assert!(matches!(
+            validate_block(
+                &wrong_state_root,
+                &genesis.header,
+                std::slice::from_ref(&genesis.header),
+                &HashMap::new(),
+                &params,
+                genesis.header.timestamp + 100,
+                BlockVerifiers::default(),
+            ),
+            Err(ConsensusError::InvalidShieldedStateRoot)
+        ));
     }
 
     #[test]
@@ -257,9 +274,80 @@ mod tests {
                 &HashMap::new(),
                 &params,
                 genesis.header.timestamp + 100,
-                None
+                BlockVerifiers::default()
             ),
             Err(ConsensusError::ExcessiveCoinbaseReward { .. })
+        ));
+    }
+
+    #[test]
+    fn v2_shielded_transactions_are_activation_gated_and_fail_closed_without_verifier() {
+        let mut params = ConsensusParams::for_network(Network::Regtest);
+        params.shielded_activation_height = Some(10);
+        let tx = Transaction {
+            version: TX_VERSION_V2,
+            inputs: vec![],
+            outputs: vec![],
+            lock_time: 0,
+            witnesses: vec![],
+            shielded_bundle: Some(ShieldedBundleV2 {
+                note_commitments: vec![Hash256::new([1; 32])],
+                nullifiers: vec![Hash256::new([2; 32])],
+                value_balance: 0,
+                stark_proof: vec![],
+            }),
+        };
+
+        assert!(matches!(
+            validate_transaction(&tx, &HashMap::new(), 9, &params, None),
+            Err(ConsensusError::ShieldedNotActive(9))
+        ));
+        assert!(matches!(
+            validate_transaction(&tx, &HashMap::new(), 10, &params, None),
+            Err(ConsensusError::MissingStarkVerifier)
+        ));
+        assert_eq!(
+            ConsensusParams::for_network(Network::Mainnet).shielded_activation_height,
+            None
+        );
+        assert_eq!(
+            ConsensusParams::for_network(Network::Testnet).shielded_activation_height,
+            None
+        );
+    }
+
+    #[test]
+    fn duplicate_nullifiers_are_rejected_before_proof_verification() {
+        struct SpentNullifier(Hash256);
+
+        impl UtxoView for SpentNullifier {
+            fn get_utxo(&self, _: &OutPoint) -> Option<UtxoEntry> {
+                None
+            }
+
+            fn contains_nullifier(&self, nullifier: &Hash256) -> Result<bool, String> {
+                Ok(*nullifier == self.0)
+            }
+        }
+
+        let params = ConsensusParams::for_network(Network::Regtest);
+        let nullifier = Hash256::new([3; 32]);
+        let tx = Transaction {
+            version: TX_VERSION_V2,
+            inputs: vec![],
+            outputs: vec![],
+            lock_time: 0,
+            witnesses: vec![],
+            shielded_bundle: Some(ShieldedBundleV2 {
+                note_commitments: vec![Hash256::new([4; 32])],
+                nullifiers: vec![nullifier],
+                value_balance: 0,
+                stark_proof: vec![],
+            }),
+        };
+        assert!(matches!(
+            validate_transaction(&tx, &SpentNullifier(nullifier), 1, &params, None),
+            Err(ConsensusError::DuplicateNullifier(found)) if found == nullifier
         ));
     }
 

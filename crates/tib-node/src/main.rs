@@ -1,5 +1,6 @@
 use clap::Parser;
 use std::path::PathBuf;
+use tib_consensus::ConsensusParams;
 use tib_network::P2pNode;
 use tib_node::{start_rpc_server_with_token, NodeEngine};
 use tib_primitives::Network;
@@ -35,6 +36,10 @@ struct Cli {
     /// Bootstrap P2P peer addresses (repeatable: --peer 127.0.0.1:19333)
     #[arg(long = "peer")]
     peers: Vec<String>,
+
+    /// Activate V2 shielded consensus at this height (disabled by default on Testnet/Mainnet)
+    #[arg(long)]
+    shielded_activation_height: Option<u64>,
 }
 
 #[tokio::main]
@@ -60,7 +65,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .rpc_addr
         .unwrap_or_else(|| format!("127.0.0.1:{}", cli.network.default_rpc_port()));
 
-    let engine = NodeEngine::open(&cli.data_path, cli.network)?;
+    let mut params = ConsensusParams::for_network(cli.network);
+    if let Some(height) = cli.shielded_activation_height {
+        params.shielded_activation_height = Some(height);
+    }
+    let engine = NodeEngine::open_with_options(&cli.data_path, params, None)?;
     let (height, tip) = engine.tip_info()?;
     info!(
         network = %cli.network,

@@ -7,9 +7,11 @@ pub use error::StorageError;
 
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use tib_consensus::{validate_block, ConsensusParams, QtcExternalVerifier, UtxoView};
+use tib_consensus::{
+    validate_block, ConsensusParams, QtcExternalVerifier, StarkProofVerifier, UtxoView,
+};
 use tib_crypto::Hash256;
 use tib_primitives::{Block, BlockHeader, OutPoint, UtxoEntry, U256};
 
@@ -18,15 +20,27 @@ const WORK_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("cumulati
 const HEIGHT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("height_to_hash");
 const UTXO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("utxos");
 const UNDO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("block_undo");
+const NULLIFIERS_TABLE: TableDefinition<&[u8], u64> = TableDefinition::new("nullifiers");
+const NOTE_COMMITMENTS_TABLE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("note_commitments");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
 const META_TIP_HASH: &str = "tip_hash";
 const META_TIP_HEIGHT: &str = "tip_height";
 
 /// Snapshot of UTXOs spent by a block so it can be cleanly rolled back during a Reorg.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockUndo {
     pub spent_utxos: Vec<(OutPoint, UtxoEntry)>,
+    #[serde(default)]
+    pub added_nullifiers: Vec<Hash256>,
+    #[serde(default)]
+    pub added_note_commitments: Vec<(Vec<u8>, Hash256)>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct LegacyBlockUndo {
+    spent_utxos: Vec<(OutPoint, UtxoEntry)>,
 }
 
 /// Summary returned when a block is persisted into the store.
@@ -70,6 +84,8 @@ impl ChainStore {
             let mut heights = write_txn.open_table(HEIGHT_TABLE)?;
             let mut utxos = write_txn.open_table(UTXO_TABLE)?;
             let mut undo = write_txn.open_table(UNDO_TABLE)?;
+            let _nullifiers = write_txn.open_table(NULLIFIERS_TABLE)?;
+            let _note_commitments = write_txn.open_table(NOTE_COMMITMENTS_TABLE)?;
             let mut meta = write_txn.open_table(META_TABLE)?;
 
             if meta.get(META_TIP_HASH)?.is_none() {
@@ -78,6 +94,8 @@ impl ChainStore {
                 let gwork = genesis.header.work();
                 let empty_undo = bincode::serialize(&BlockUndo {
                     spent_utxos: vec![],
+                    added_nullifiers: vec![],
+                    added_note_commitments: vec![],
                 })?;
 
                 blocks.insert(ghash.as_bytes().as_slice(), gbytes.as_slice())?;
@@ -230,6 +248,55 @@ impl ChainStore {
         Ok(map)
     }
 
+    pub fn contains_nullifier_checked(&self, nullifier: &Hash256) -> Result<bool, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let nullifiers = read_txn.open_table(NULLIFIERS_TABLE)?;
+        Ok(nullifiers.get(nullifier.as_bytes().as_slice())?.is_some())
+    }
+
+    pub fn note_commitments(&self) -> Result<Vec<Hash256>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let commitments = read_txn.open_table(NOTE_COMMITMENTS_TABLE)?;
+        commitments
+            .iter()?
+            .map(|item| {
+                let (_, value) = item?;
+                Hash256::from_slice(value.value())
+                    .ok_or_else(|| StorageError::Corrupted("invalid note commitment".into()))
+            })
+            .collect()
+    }
+
+    fn snapshot_state(&self) -> Result<StateSnapshot, StorageError> {
+        let mut state = StateSnapshot {
+            utxos: self.snapshot_utxos()?,
+            nullifiers: HashSet::new(),
+            note_commitments: BTreeMap::new(),
+        };
+        let read_txn = self.db.begin_read()?;
+        {
+            let nullifiers = read_txn.open_table(NULLIFIERS_TABLE)?;
+            for item in nullifiers.iter()? {
+                let (key, _) = item?;
+                let nullifier = Hash256::from_slice(key.value())
+                    .ok_or_else(|| StorageError::Corrupted("invalid nullifier".into()))?;
+                state.nullifiers.insert(nullifier);
+            }
+        }
+        {
+            let commitments = read_txn.open_table(NOTE_COMMITMENTS_TABLE)?;
+            for item in commitments.iter()? {
+                let (key, value) = item?;
+                let commitment = Hash256::from_slice(value.value())
+                    .ok_or_else(|| StorageError::Corrupted("invalid note commitment".into()))?;
+                state
+                    .note_commitments
+                    .insert(key.value().to_vec(), commitment);
+            }
+        }
+        Ok(state)
+    }
+
     /// Returns up to `count` ancestor headers ending at `tip_hash`, ordered oldest -> newest.
     pub fn get_ancestor_headers(
         &self,
@@ -263,6 +330,7 @@ impl ChainStore {
         params: &ConsensusParams,
         now_unix_secs: u64,
         external_qtc: Option<&dyn QtcExternalVerifier>,
+        stark_verifier: Option<&dyn StarkProofVerifier>,
     ) -> Result<BlockInsertOutcome, StorageError> {
         let block_hash = block.hash();
         if self.get_block(&block_hash)?.is_some() {
@@ -304,7 +372,10 @@ impl ChainStore {
                 self,
                 params,
                 now_unix_secs,
-                external_qtc,
+                tib_consensus::BlockVerifiers {
+                    external_qtc,
+                    stark_proof: stark_verifier,
+                },
             )?;
 
             let write_txn = self.db.begin_write()?;
@@ -313,10 +384,28 @@ impl ChainStore {
                 let mut work = write_txn.open_table(WORK_TABLE)?;
                 let mut heights = write_txn.open_table(HEIGHT_TABLE)?;
                 let mut utxos = write_txn.open_table(UTXO_TABLE)?;
+                let mut nullifiers = write_txn.open_table(NULLIFIERS_TABLE)?;
+                let mut note_commitments = write_txn.open_table(NOTE_COMMITMENTS_TABLE)?;
                 let mut undo = write_txn.open_table(UNDO_TABLE)?;
                 let mut meta = write_txn.open_table(META_TABLE)?;
 
-                let undo_record = apply_block_utxos_in_table(&block, &mut utxos)?;
+                let undo_record = apply_block_state_in_table(
+                    &block,
+                    &mut utxos,
+                    &mut nullifiers,
+                    &mut note_commitments,
+                )?;
+                let expected_state_root = if params
+                    .shielded_activation_height
+                    .is_some_and(|height| block.header.height >= height)
+                {
+                    note_commitment_root_from_table(&note_commitments)?
+                } else {
+                    Hash256::ZERO
+                };
+                if block.header.state_root != expected_state_root {
+                    return Err(tib_consensus::ConsensusError::InvalidShieldedStateRoot.into());
+                }
                 let block_bytes = bincode::serialize(&block)?;
                 let undo_bytes = bincode::serialize(&undo_record)?;
 
@@ -395,11 +484,11 @@ impl ChainStore {
 
         // Simulate rollback + full validation of every block on the new fork in memory first,
         // so an invalid fork NEVER corrupts the persistent database.
-        let mut sim_utxos = self.snapshot_utxos()?;
+        let mut sim_state = self.snapshot_state()?;
         for disc in &to_disconnect {
             let disc_hash = disc.hash();
             let undo = self.get_undo(&disc_hash)?;
-            revert_block_utxos_in_map(disc, &undo, &mut sim_utxos);
+            revert_block_state_in_map(disc, &undo, &mut sim_state);
         }
 
         let mut new_undos: Vec<(Hash256, BlockUndo)> = Vec::with_capacity(to_connect.len());
@@ -413,12 +502,15 @@ impl ChainStore {
                 conn,
                 &conn_parent,
                 &anc_headers,
-                &sim_utxos,
+                &sim_state,
                 params,
                 now_unix_secs,
-                external_qtc,
+                tib_consensus::BlockVerifiers {
+                    external_qtc,
+                    stark_proof: stark_verifier,
+                },
             )?;
-            let undo = apply_block_utxos_in_map(conn, &mut sim_utxos)?;
+            let undo = apply_block_state_in_map(conn, &mut sim_state)?;
             new_undos.push((conn.hash(), undo));
             anc_headers.push(conn.header.clone());
             if anc_headers.len() > window_needed {
@@ -433,6 +525,8 @@ impl ChainStore {
             let mut work = write_txn.open_table(WORK_TABLE)?;
             let mut heights = write_txn.open_table(HEIGHT_TABLE)?;
             let mut utxos = write_txn.open_table(UTXO_TABLE)?;
+            let mut nullifiers = write_txn.open_table(NULLIFIERS_TABLE)?;
+            let mut note_commitments = write_txn.open_table(NOTE_COMMITMENTS_TABLE)?;
             let mut undo_table = write_txn.open_table(UNDO_TABLE)?;
             let mut meta = write_txn.open_table(META_TABLE)?;
 
@@ -454,17 +548,45 @@ impl ChainStore {
                     })?
                     .value()
                     .to_vec();
-                let undo_rec: BlockUndo = bincode::deserialize(&undo_bytes)?;
-                revert_block_utxos_in_table(disc, &undo_rec, &mut utxos)?;
+                let undo_rec = deserialize_block_undo(&undo_bytes)?;
+                revert_block_state_in_table(
+                    disc,
+                    &undo_rec,
+                    &mut utxos,
+                    &mut nullifiers,
+                    &mut note_commitments,
+                )?;
                 heights.remove(disc.header.height)?;
             }
 
             // Connect new branch UTXOs, undo records & height indices.
             for (conn, (chash, undo_rec)) in to_connect.iter().zip(new_undos.iter()) {
-                let _ = apply_block_utxos_in_table(conn, &mut utxos)?;
+                let actual_undo = apply_block_state_in_table(
+                    conn,
+                    &mut utxos,
+                    &mut nullifiers,
+                    &mut note_commitments,
+                )?;
+                if actual_undo != *undo_rec {
+                    return Err(StorageError::Corrupted(
+                        "simulated shielded undo differs from committed state".into(),
+                    ));
+                }
                 let undo_bytes = bincode::serialize(undo_rec)?;
                 undo_table.insert(chash.as_bytes().as_slice(), undo_bytes.as_slice())?;
                 heights.insert(conn.header.height, chash.as_bytes().as_slice())?;
+            }
+
+            let expected_state_root = if params
+                .shielded_activation_height
+                .is_some_and(|height| block.header.height >= height)
+            {
+                note_commitment_root_from_table(&note_commitments)?
+            } else {
+                Hash256::ZERO
+            };
+            if block.header.state_root != expected_state_root {
+                return Err(tib_consensus::ConsensusError::InvalidShieldedStateRoot.into());
             }
 
             meta.insert(META_TIP_HASH, block_hash.as_bytes().as_slice())?;
@@ -490,7 +612,7 @@ impl ChainStore {
         let guard = undo_table
             .get(hash.as_bytes().as_slice())?
             .ok_or_else(|| StorageError::Corrupted("missing undo record".into()))?;
-        Ok(bincode::deserialize(guard.value())?)
+        deserialize_block_undo(guard.value())
     }
 }
 
@@ -498,14 +620,94 @@ impl UtxoView for ChainStore {
     fn get_utxo(&self, outpoint: &OutPoint) -> Option<UtxoEntry> {
         self.get_utxo_checked(outpoint).ok().flatten()
     }
+
+    fn contains_nullifier(&self, nullifier: &Hash256) -> Result<bool, String> {
+        self.contains_nullifier_checked(nullifier)
+            .map_err(|error| error.to_string())
+    }
+
+    fn note_commitments(&self) -> Result<Vec<Hash256>, String> {
+        ChainStore::note_commitments(self).map_err(|error| error.to_string())
+    }
 }
 
-fn apply_block_utxos_in_table(
+fn deserialize_exact<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, bincode::Error> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let value = bincode::deserialize_from(&mut cursor)?;
+    if cursor.position() != bytes.len() as u64 {
+        return Err(Box::new(bincode::ErrorKind::Custom(
+            "trailing bytes after serialized value".into(),
+        )));
+    }
+    Ok(value)
+}
+
+fn deserialize_block_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
+    match deserialize_exact(bytes) {
+        Ok(undo) => Ok(undo),
+        Err(_) => {
+            let legacy: LegacyBlockUndo = deserialize_exact(bytes)?;
+            Ok(BlockUndo {
+                spent_utxos: legacy.spent_utxos,
+                added_nullifiers: Vec::new(),
+                added_note_commitments: Vec::new(),
+            })
+        }
+    }
+}
+
+struct StateSnapshot {
+    utxos: HashMap<OutPoint, UtxoEntry>,
+    nullifiers: HashSet<Hash256>,
+    note_commitments: BTreeMap<Vec<u8>, Hash256>,
+}
+
+impl UtxoView for StateSnapshot {
+    fn get_utxo(&self, outpoint: &OutPoint) -> Option<UtxoEntry> {
+        self.utxos.get(outpoint).cloned()
+    }
+
+    fn contains_nullifier(&self, nullifier: &Hash256) -> Result<bool, String> {
+        Ok(self.nullifiers.contains(nullifier))
+    }
+
+    fn note_commitments(&self) -> Result<Vec<Hash256>, String> {
+        Ok(self.note_commitments.values().copied().collect())
+    }
+}
+
+fn note_commitment_key(height: u64, tx_index: usize, commitment_index: usize) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&height.to_be_bytes());
+    key[8..12].copy_from_slice(&(tx_index as u32).to_be_bytes());
+    key[12..].copy_from_slice(&(commitment_index as u32).to_be_bytes());
+    key
+}
+
+fn note_commitment_root_from_table(
+    table: &redb::Table<'_, &[u8], &[u8]>,
+) -> Result<Hash256, StorageError> {
+    let commitments = table
+        .iter()?
+        .map(|item| {
+            let (_, value) = item?;
+            Hash256::from_slice(value.value())
+                .ok_or_else(|| StorageError::Corrupted("invalid note commitment".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tib_consensus::note_commitment_root(&commitments))
+}
+
+fn apply_block_state_in_table(
     block: &Block,
     utxos: &mut redb::Table<'_, &[u8], &[u8]>,
+    nullifiers: &mut redb::Table<'_, &[u8], u64>,
+    note_commitments: &mut redb::Table<'_, &[u8], &[u8]>,
 ) -> Result<BlockUndo, StorageError> {
     let mut spent_utxos = Vec::new();
-    for tx in &block.transactions {
+    let mut added_nullifiers = Vec::new();
+    let mut added_note_commitments = Vec::new();
+    for (tx_index, tx) in block.transactions.iter().enumerate() {
         if !tx.is_coinbase() {
             for input in &tx.inputs {
                 let key = bincode::serialize(&input.previous_output)?;
@@ -533,14 +735,36 @@ fn apply_block_utxos_in_table(
             let val = bincode::serialize(&entry)?;
             utxos.insert(key.as_slice(), val.as_slice())?;
         }
+        if let Some(bundle) = &tx.shielded_bundle {
+            for nullifier in &bundle.nullifiers {
+                if nullifiers.get(nullifier.as_bytes().as_slice())?.is_some() {
+                    return Err(
+                        tib_consensus::ConsensusError::DuplicateNullifier(*nullifier).into(),
+                    );
+                }
+                nullifiers.insert(nullifier.as_bytes().as_slice(), block.header.height)?;
+                added_nullifiers.push(*nullifier);
+            }
+            for (commitment_index, commitment) in bundle.note_commitments.iter().enumerate() {
+                let key = note_commitment_key(block.header.height, tx_index, commitment_index);
+                note_commitments.insert(key.as_slice(), commitment.as_bytes().as_slice())?;
+                added_note_commitments.push((key.to_vec(), *commitment));
+            }
+        }
     }
-    Ok(BlockUndo { spent_utxos })
+    Ok(BlockUndo {
+        spent_utxos,
+        added_nullifiers,
+        added_note_commitments,
+    })
 }
 
-fn revert_block_utxos_in_table(
+fn revert_block_state_in_table(
     block: &Block,
     undo: &BlockUndo,
     utxos: &mut redb::Table<'_, &[u8], &[u8]>,
+    nullifiers: &mut redb::Table<'_, &[u8], u64>,
+    note_commitments: &mut redb::Table<'_, &[u8], &[u8]>,
 ) -> Result<(), StorageError> {
     for tx in block.transactions.iter().rev() {
         let txid = tx.txid();
@@ -553,6 +777,12 @@ fn revert_block_utxos_in_table(
             utxos.remove(key.as_slice())?;
         }
     }
+    for nullifier in &undo.added_nullifiers {
+        nullifiers.remove(nullifier.as_bytes().as_slice())?;
+    }
+    for (key, _) in &undo.added_note_commitments {
+        note_commitments.remove(key.as_slice())?;
+    }
     for (op, entry) in &undo.spent_utxos {
         let key = bincode::serialize(op)?;
         let val = bincode::serialize(entry)?;
@@ -561,15 +791,17 @@ fn revert_block_utxos_in_table(
     Ok(())
 }
 
-fn apply_block_utxos_in_map(
+fn apply_block_state_in_map(
     block: &Block,
-    utxos: &mut HashMap<OutPoint, UtxoEntry>,
+    state: &mut StateSnapshot,
 ) -> Result<BlockUndo, StorageError> {
     let mut spent_utxos = Vec::new();
-    for tx in &block.transactions {
+    let mut added_nullifiers = Vec::new();
+    let mut added_note_commitments = Vec::new();
+    for (tx_index, tx) in block.transactions.iter().enumerate() {
         if !tx.is_coinbase() {
             for input in &tx.inputs {
-                let entry = utxos.remove(&input.previous_output).ok_or_else(|| {
+                let entry = state.utxos.remove(&input.previous_output).ok_or_else(|| {
                     StorageError::Corrupted("missing UTXO during sim apply".into())
                 })?;
                 spent_utxos.push((input.previous_output, entry));
@@ -577,7 +809,7 @@ fn apply_block_utxos_in_map(
         }
         let txid = tx.txid();
         for (vout, out) in tx.outputs.iter().enumerate() {
-            utxos.insert(
+            state.utxos.insert(
                 OutPoint {
                     txid,
                     vout: vout as u32,
@@ -589,26 +821,47 @@ fn apply_block_utxos_in_map(
                 },
             );
         }
+        if let Some(bundle) = &tx.shielded_bundle {
+            for nullifier in &bundle.nullifiers {
+                if !state.nullifiers.insert(*nullifier) {
+                    return Err(
+                        tib_consensus::ConsensusError::DuplicateNullifier(*nullifier).into(),
+                    );
+                }
+                added_nullifiers.push(*nullifier);
+            }
+            for (commitment_index, commitment) in bundle.note_commitments.iter().enumerate() {
+                let key = note_commitment_key(block.header.height, tx_index, commitment_index);
+                state.note_commitments.insert(key.to_vec(), *commitment);
+                added_note_commitments.push((key.to_vec(), *commitment));
+            }
+        }
     }
-    Ok(BlockUndo { spent_utxos })
+    Ok(BlockUndo {
+        spent_utxos,
+        added_nullifiers,
+        added_note_commitments,
+    })
 }
 
-fn revert_block_utxos_in_map(
-    block: &Block,
-    undo: &BlockUndo,
-    utxos: &mut HashMap<OutPoint, UtxoEntry>,
-) {
+fn revert_block_state_in_map(block: &Block, undo: &BlockUndo, state: &mut StateSnapshot) {
     for tx in block.transactions.iter().rev() {
         let txid = tx.txid();
         for vout in 0..tx.outputs.len() {
-            utxos.remove(&OutPoint {
+            state.utxos.remove(&OutPoint {
                 txid,
                 vout: vout as u32,
             });
         }
     }
+    for nullifier in &undo.added_nullifiers {
+        state.nullifiers.remove(nullifier);
+    }
+    for (key, _) in &undo.added_note_commitments {
+        state.note_commitments.remove(key.as_slice());
+    }
     for (op, entry) in &undo.spent_utxos {
-        utxos.insert(*op, entry.clone());
+        state.utxos.insert(*op, entry.clone());
     }
 }
 
@@ -622,8 +875,8 @@ mod tests {
     };
     use tib_crypto::MlDsaKeypair;
     use tib_primitives::{
-        genesis_block, ConsensusProof, Network, Nonce64, QtcAuxPowProof, Transaction,
-        BLOCK_VERSION_V1,
+        genesis_block, ConsensusProof, Network, Nonce64, QtcAuxPowProof, ShieldedBundleV2,
+        Transaction, BLOCK_VERSION_V1, TX_VERSION_V2,
     };
 
     struct MockQtcVerifier;
@@ -657,6 +910,101 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shielded_state_undo_rolls_back_nullifiers_and_commitments_together() {
+        let dir = tempdir().unwrap();
+        let params = ConsensusParams::for_network(Network::Regtest);
+        let genesis = genesis_block(Network::Regtest, params.max_target);
+        let store = ChainStore::open(dir.path().join("shielded.redb"), &genesis).unwrap();
+        let nullifier = Hash256::new([0x51; 32]);
+        let commitment = Hash256::new([0x72; 32]);
+        let coinbase = Transaction::new_coinbase(1, 0, Hash256::ZERO, b"shielded-state-test");
+        let shielded = Transaction {
+            version: TX_VERSION_V2,
+            inputs: vec![],
+            outputs: vec![],
+            lock_time: 0,
+            witnesses: vec![],
+            shielded_bundle: Some(ShieldedBundleV2 {
+                note_commitments: vec![commitment],
+                nullifiers: vec![nullifier],
+                value_balance: 0,
+                stark_proof: vec![],
+            }),
+        };
+        let block = Block {
+            header: BlockHeader {
+                version: BLOCK_VERSION_V1,
+                chain_id: Network::Regtest.chain_id(),
+                height: 1,
+                parent_hash: genesis.hash(),
+                tx_merkle_root: tib_crypto::compute_merkle_root(&[
+                    coinbase.txid(),
+                    shielded.txid(),
+                ]),
+                state_root: Hash256::ZERO,
+                timestamp: genesis.header.timestamp + 2,
+                target: params.max_target,
+                consensus_proof: ConsensusProof::NativePow {
+                    nonce: Nonce64::ZERO,
+                },
+            },
+            transactions: vec![coinbase, shielded],
+        };
+
+        let write_txn = store.db.begin_write().unwrap();
+        let undo = {
+            let mut utxos = write_txn.open_table(UTXO_TABLE).unwrap();
+            let mut nullifiers = write_txn.open_table(NULLIFIERS_TABLE).unwrap();
+            let mut notes = write_txn.open_table(NOTE_COMMITMENTS_TABLE).unwrap();
+            apply_block_state_in_table(&block, &mut utxos, &mut nullifiers, &mut notes).unwrap()
+        };
+        write_txn.commit().unwrap();
+
+        assert!(store.contains_nullifier_checked(&nullifier).unwrap());
+        assert_eq!(store.note_commitments().unwrap(), vec![commitment]);
+        assert!(matches!(
+            tib_consensus::validate_transaction(
+                &block.transactions[1],
+                &store,
+                1,
+                &params,
+                None,
+            ),
+            Err(tib_consensus::ConsensusError::DuplicateNullifier(found))
+                if found == nullifier
+        ));
+
+        let write_txn = store.db.begin_write().unwrap();
+        {
+            let mut utxos = write_txn.open_table(UTXO_TABLE).unwrap();
+            let mut nullifiers = write_txn.open_table(NULLIFIERS_TABLE).unwrap();
+            let mut notes = write_txn.open_table(NOTE_COMMITMENTS_TABLE).unwrap();
+            revert_block_state_in_table(&block, &undo, &mut utxos, &mut nullifiers, &mut notes)
+                .unwrap();
+        }
+
+        write_txn.commit().unwrap();
+
+        assert!(!store.contains_nullifier_checked(&nullifier).unwrap());
+        assert!(store.note_commitments().unwrap().is_empty());
+        assert!(matches!(
+            tib_consensus::validate_transaction(&block.transactions[1], &store, 1, &params, None,),
+            Err(tib_consensus::ConsensusError::MissingStarkVerifier)
+        ));
+    }
+
+    #[test]
+    fn legacy_utxo_undo_records_remain_readable() {
+        let bytes = bincode::serialize(&LegacyBlockUndo {
+            spent_utxos: vec![],
+        })
+        .unwrap();
+        let undo = deserialize_block_undo(&bytes).unwrap();
+        assert!(undo.added_nullifiers.is_empty());
+        assert!(undo.added_note_commitments.is_empty());
+    }
+
     fn mine_child(
         store: &ChainStore,
         parent: &Block,
@@ -678,7 +1026,7 @@ mod tests {
                 height,
                 parent_hash: parent.hash(),
                 tx_merkle_root: merkle,
-                state_root: Hash256::ZERO,
+                state_root: tib_consensus::note_commitment_root(&store.note_commitments().unwrap()),
                 timestamp: parent.header.timestamp + params.target_block_time_secs,
                 target,
                 consensus_proof: ConsensusProof::NativePow {
@@ -718,7 +1066,7 @@ mod tests {
             height,
             parent_hash: parent.hash(),
             tx_merkle_root: merkle,
-            state_root: Hash256::ZERO,
+            state_root: tib_consensus::note_commitment_root(&store.note_commitments().unwrap()),
             timestamp: parent.header.timestamp + params.target_block_time_secs,
             target,
             consensus_proof: ConsensusProof::NativePow {
@@ -764,7 +1112,9 @@ mod tests {
 
         // Branch A: height 1
         let a1 = mine_child(&store, &genesis, miner_a, &params, b"branchA-1");
-        let out_a1 = store.process_block(a1.clone(), &params, now, None).unwrap();
+        let out_a1 = store
+            .process_block(a1.clone(), &params, now, None, None)
+            .unwrap();
         assert!(matches!(
             out_a1,
             BlockInsertOutcome::ExtendedCanonical { new_height: 1, .. }
@@ -773,7 +1123,9 @@ mod tests {
 
         // Branch B: height 1 (side branch, equal work -> stays side branch)
         let b1 = mine_child(&store, &genesis, miner_b, &params, b"branchB-1");
-        let out_b1 = store.process_block(b1.clone(), &params, now, None).unwrap();
+        let out_b1 = store
+            .process_block(b1.clone(), &params, now, None, None)
+            .unwrap();
         assert!(matches!(
             out_b1,
             BlockInsertOutcome::StoredSideBranch { height: 1, .. }
@@ -782,7 +1134,9 @@ mod tests {
 
         // Branch B: height 2 (heavier -> triggers atomic Reorg!)
         let b2 = mine_child(&store, &b1, miner_b, &params, b"branchB-2");
-        let out_b2 = store.process_block(b2.clone(), &params, now, None).unwrap();
+        let out_b2 = store
+            .process_block(b2.clone(), &params, now, None, None)
+            .unwrap();
         assert!(matches!(
             out_b2,
             BlockInsertOutcome::Reorganized { new_height: 2, .. }
@@ -806,11 +1160,13 @@ mod tests {
         let now = genesis.header.timestamp + 3600;
 
         let native_a1 = mine_child(&store, &genesis, native_miner, &params, b"native");
-        store.process_block(native_a1, &params, now, None).unwrap();
+        store
+            .process_block(native_a1, &params, now, None, None)
+            .unwrap();
 
         let aux_b1 = mine_auxpow_child(&store, &genesis, aux_miner, &params, b"aux-1");
         let out_b1 = store
-            .process_block(aux_b1.clone(), &params, now, Some(&MockQtcVerifier))
+            .process_block(aux_b1.clone(), &params, now, Some(&MockQtcVerifier), None)
             .unwrap();
         assert!(matches!(
             out_b1,
@@ -819,7 +1175,7 @@ mod tests {
 
         let aux_b2 = mine_auxpow_child(&store, &aux_b1, aux_miner, &params, b"aux-2");
         let out_b2 = store
-            .process_block(aux_b2.clone(), &params, now, Some(&MockQtcVerifier))
+            .process_block(aux_b2.clone(), &params, now, Some(&MockQtcVerifier), None)
             .unwrap();
         assert!(matches!(
             out_b2,

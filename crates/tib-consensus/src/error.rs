@@ -1,4 +1,5 @@
 use thiserror::Error;
+use tib_crypto::Hash256;
 use tib_primitives::OutPoint;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -50,6 +51,33 @@ pub enum ConsensusError {
 
     #[error("unsupported transaction version or unexpected shielded bundle in MVP")]
     UnsupportedTxFeature,
+
+    #[error("V2 shielded transactions are not active at height {0}")]
+    ShieldedNotActive(u64),
+
+    #[error("V2 shielded transaction requires a shielded bundle")]
+    MissingShieldedBundle,
+
+    #[error("shielded bundle has no commitments or nullifiers")]
+    EmptyShieldedBundle,
+
+    #[error("duplicate shielded nullifier: {0}")]
+    DuplicateNullifier(Hash256),
+
+    #[error("shielded value balance exceeds the monetary supply bound")]
+    ShieldedValueBalanceOutOfRange,
+
+    #[error("shielded proof verifier is not configured")]
+    MissingStarkVerifier,
+
+    #[error("STARK proof verification failed: {0}")]
+    InvalidStarkProof(String),
+
+    #[error("shielded state root mismatch")]
+    InvalidShieldedStateRoot,
+
+    #[error("shielded state is unavailable: {0}")]
+    ShieldedStateUnavailable(String),
 
     #[error("transaction has empty inputs or outputs")]
     EmptyTxInputsOrOutputs,

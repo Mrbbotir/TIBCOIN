@@ -28,13 +28,15 @@ fn peer_rate_key(remote: &str) -> String {
 }
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tib_crypto::Hash256;
 use tib_primitives::{Block, Network, Transaction};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
@@ -114,6 +116,75 @@ pub struct PeerSummary {
     pub best_height: u64,
 }
 
+/// Async byte stream used by peer transports. Implementations can wrap TCP streams
+/// or authenticated multiplexed substreams without changing the P2P protocol.
+pub trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerStream for T {}
+
+pub type BoxedPeerStream = Box<dyn PeerStream>;
+pub type PeerAcceptFuture<'a> =
+    Pin<Box<dyn Future<Output = std::io::Result<(BoxedPeerStream, SocketAddr)>> + Send + 'a>>;
+pub type PeerBindFuture<'a> =
+    Pin<Box<dyn Future<Output = std::io::Result<Box<dyn PeerListener>>> + Send + 'a>>;
+
+pub trait PeerListener: Send {
+    fn local_addr(&self) -> std::io::Result<SocketAddr>;
+    fn accept<'a>(&'a mut self) -> PeerAcceptFuture<'a>;
+}
+
+/// Transport boundary for peer sockets. TCP is the default; alternative transports
+/// can provide the same framed async stream interface.
+pub trait PeerTransport: Send + Sync + 'static {
+    fn bind<'a>(&'a self, address: &'a str) -> PeerBindFuture<'a>;
+    fn connect<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<BoxedPeerStream>> + Send + 'a>>;
+}
+
+#[derive(Default)]
+pub struct TcpTransport;
+
+struct TcpPeerListener(TcpListener);
+
+impl PeerListener for TcpPeerListener {
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+
+    fn accept<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<(BoxedPeerStream, SocketAddr)>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let (stream, remote) = self.0.accept().await?;
+            Ok((Box::new(stream) as BoxedPeerStream, remote))
+        })
+    }
+}
+
+impl PeerTransport for TcpTransport {
+    fn bind<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<Box<dyn PeerListener>>> + Send + 'a>> {
+        Box::pin(async move {
+            let listener = TcpListener::bind(address).await?;
+            Ok(Box::new(TcpPeerListener(listener)) as Box<dyn PeerListener>)
+        })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<BoxedPeerStream>> + Send + 'a>> {
+        Box::pin(async move {
+            let stream = TcpStream::connect(address).await?;
+            Ok(Box::new(stream) as BoxedPeerStream)
+        })
+    }
+}
+
 struct PeerHandle {
     listen_addr: String,
     best_height: u64,
@@ -130,6 +201,7 @@ pub struct P2pNode {
     seen_txs: Arc<RwLock<HashSet<Hash256>>>,
     peer_rates: Arc<RwLock<HashMap<String, PeerRate>>>,
     max_peers: usize,
+    transport: Arc<dyn PeerTransport>,
     chain: Arc<dyn ChainService>,
 }
 
@@ -144,6 +216,22 @@ impl P2pNode {
         chain: Arc<dyn ChainService>,
         max_peers: usize,
     ) -> Self {
+        Self::new_with_transport(
+            network,
+            listen_addr,
+            chain,
+            Arc::new(TcpTransport),
+            max_peers,
+        )
+    }
+
+    pub fn new_with_transport(
+        network: Network,
+        listen_addr: String,
+        chain: Arc<dyn ChainService>,
+        transport: Arc<dyn PeerTransport>,
+        max_peers: usize,
+    ) -> Self {
         Self {
             network,
             listen_addr: Arc::new(RwLock::new(listen_addr)),
@@ -152,13 +240,14 @@ impl P2pNode {
             seen_txs: Arc::new(RwLock::new(HashSet::new())),
             peer_rates: Arc::new(RwLock::new(HashMap::new())),
             max_peers,
+            transport,
             chain,
         }
     }
 
     /// Starts listening for incoming TCP P2P connections and returns the bound local `SocketAddr`.
     pub async fn start_listener(&self, bind_addr: &str) -> Result<SocketAddr, NetworkError> {
-        let listener = TcpListener::bind(bind_addr).await?;
+        let mut listener = self.transport.bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         *self.listen_addr.write().await = local_addr.to_string();
         info!(addr = %local_addr, "TIBCOIN P2P listener started");
@@ -218,7 +307,7 @@ impl P2pNode {
     }
 
     async fn connect_peer_inner(&self, peer_addr: String) -> Result<(), NetworkError> {
-        let stream = TcpStream::connect(&peer_addr).await?;
+        let stream = self.transport.connect(&peer_addr).await?;
         self.handle_connection(stream, peer_addr.clone()).await
     }
 
@@ -276,7 +365,7 @@ impl P2pNode {
 
     async fn handle_connection(
         &self,
-        mut stream: TcpStream,
+        mut stream: BoxedPeerStream,
         remote_label: String,
     ) -> Result<(), NetworkError> {
         let rate_key = peer_rate_key(&remote_label);
@@ -396,7 +485,7 @@ impl P2pNode {
         }
         let _ = tx_out.send(P2pMessage::GetPeers).await;
 
-        let (mut reader, mut writer) = stream.into_split();
+        let (mut reader, mut writer) = tokio::io::split(stream);
 
         let write_task = tokio::spawn(async move {
             while let Some(msg) = rx_out.recv().await {

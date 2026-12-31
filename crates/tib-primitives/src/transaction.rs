@@ -8,6 +8,7 @@ pub const COIN: u64 = 100_000_000;
 
 /// Current transparent UTXO transaction version.
 pub const TX_VERSION_V1: u32 = 1;
+pub const TX_VERSION_V2: u32 = 2;
 
 /// Reference to a specific unspent output of a previous transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

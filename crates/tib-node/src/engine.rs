@@ -2,7 +2,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tib_consensus::{next_target_lwma_for_proof, ConsensusParams, QuantusVerifier};
+use tib_consensus::{
+    next_target_lwma_for_proof, ConsensusParams, QuantusVerifier, StarkProofVerifier,
+};
 use tib_crypto::{compute_merkle_root, Hash256};
 use tib_mempool::{Mempool, MempoolError};
 use tib_network::{ChainService, P2pNode, PeerSummary};
@@ -34,12 +36,21 @@ pub struct NodeEngine {
     pub store: Arc<ChainStore>,
     pub mempool: Arc<Mutex<Mempool>>,
     qtc_verifier: QuantusVerifier,
+    stark_verifier: Option<Arc<dyn StarkProofVerifier>>,
     p2p: RwLock<Option<P2pNode>>,
 }
 
 impl NodeEngine {
     pub fn open<P: AsRef<Path>>(data_path: P, network: Network) -> Result<Arc<Self>, NodeError> {
-        let params = ConsensusParams::for_network(network);
+        Self::open_with_options(data_path, ConsensusParams::for_network(network), None)
+    }
+
+    pub fn open_with_options<P: AsRef<Path>>(
+        data_path: P,
+        params: ConsensusParams,
+        stark_verifier: Option<Arc<dyn StarkProofVerifier>>,
+    ) -> Result<Arc<Self>, NodeError> {
+        let network = params.network;
         let genesis = genesis_block(network, params.max_target);
         let store = Arc::new(ChainStore::open(data_path, &genesis)?);
         Ok(Arc::new(Self {
@@ -47,6 +58,7 @@ impl NodeEngine {
             store,
             mempool: Arc::new(Mutex::new(Mempool::new())),
             qtc_verifier: QuantusVerifier,
+            stark_verifier,
             p2p: RwLock::new(None),
         }))
     }
@@ -98,6 +110,15 @@ impl NodeEngine {
         let mtp = tib_consensus::median_time_past(&recent);
         let now = current_unix_secs();
         let timestamp = now.max(mtp + 1);
+        let state_root = if self
+            .params
+            .shielded_activation_height
+            .is_some_and(|height| next_height >= height)
+        {
+            tib_consensus::note_commitment_root(&self.store.note_commitments()?)
+        } else {
+            Hash256::ZERO
+        };
 
         let header = BlockHeader {
             version: BLOCK_VERSION_V1,
@@ -105,7 +126,7 @@ impl NodeEngine {
             height: next_height,
             parent_hash: tip.hash(),
             tx_merkle_root,
-            state_root: Hash256::ZERO,
+            state_root,
             timestamp,
             target,
             consensus_proof: ConsensusProof::NativePow {
@@ -126,9 +147,13 @@ impl NodeEngine {
         broadcast: bool,
     ) -> Result<BlockInsertOutcome, NodeError> {
         let now = current_unix_secs();
-        let outcome =
-            self.store
-                .process_block(block.clone(), &self.params, now, Some(&self.qtc_verifier))?;
+        let outcome = self.store.process_block(
+            block.clone(),
+            &self.params,
+            now,
+            Some(&self.qtc_verifier),
+            self.stark_verifier.as_deref(),
+        )?;
 
         match &outcome {
             BlockInsertOutcome::ExtendedCanonical {
@@ -165,13 +190,19 @@ impl NodeEngine {
                                 self.store.as_ref(),
                                 new_height + 1,
                                 &self.params,
+                                self.stark_verifier.as_deref(),
                             );
                         }
                     }
                     for conn in connected_blocks {
                         pool.remove_for_block(conn);
                     }
-                    pool.revalidate_after_reorg(self.store.as_ref(), new_height + 1, &self.params);
+                    pool.revalidate_after_reorg(
+                        self.store.as_ref(),
+                        new_height + 1,
+                        &self.params,
+                        self.stark_verifier.as_deref(),
+                    );
                 }
                 warn!(
                     old_tip = %old_tip,
@@ -206,7 +237,13 @@ impl NodeEngine {
         let next_height = self.store.tip_height()? + 1;
         let txid = {
             let mut pool = self.mempool.lock().expect("mempool lock");
-            pool.add_transaction(tx.clone(), self.store.as_ref(), next_height, &self.params)?
+            pool.add_transaction(
+                tx.clone(),
+                self.store.as_ref(),
+                next_height,
+                &self.params,
+                self.stark_verifier.as_deref(),
+            )?
         };
         info!(%txid, "accepted ML-DSA transaction into mempool");
         if broadcast {

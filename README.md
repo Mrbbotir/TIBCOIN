@@ -80,4 +80,5 @@ Mine 1 more block to confirm Alice's transaction, then check Bob's balance on **
 ## Engineering Documentation
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Detailed protocol & crate architecture
 - [`docs/AUXPOW_QUANTUS_SPEC.md`](docs/AUXPOW_QUANTUS_SPEC.md) — Quantus (QTC) Hybrid AuxPoW feasibility, 3-layer commitment chain, 6-file audit checklist, and security model
+- [`docs/PRIVACY_STARK_SPEC.md`](docs/PRIVACY_STARK_SPEC.md) — V2 shielded state, exact circuit boundary, nullifier derivation, and verifier integration requirements
 - [`docs/ROADMAP_AND_ACCEPTANCE.md`](docs/ROADMAP_AND_ACCEPTANCE.md) — Phased milestones and MVP acceptance criteria verification

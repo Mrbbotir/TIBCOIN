@@ -12,7 +12,7 @@ pub use block::{
 pub use network::Network;
 pub use transaction::{
     OutPoint, ShieldedBundleV2, Transaction, TxInput, TxOutput, TxWitness, UtxoEntry, COIN,
-    TX_VERSION_V1,
+    TX_VERSION_V1, TX_VERSION_V2,
 };
 pub use uint256::U256;
 

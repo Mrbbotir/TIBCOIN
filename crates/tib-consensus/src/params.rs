@@ -29,6 +29,9 @@ pub struct ConsensusParams {
     /// Changing this field is a consensus/configuration change and requires
     /// coordinating all node operators before it is used on a live network.
     pub auxpow_activation_height: Option<u64>,
+    /// Height at which V2 shielded transactions become valid. `None` disables
+    /// shielded transactions on that network.
+    pub shielded_activation_height: Option<u64>,
 }
 
 impl ConsensusParams {
@@ -45,6 +48,7 @@ impl ConsensusParams {
                 max_block_weight: 8_000_000,
                 max_future_drift_secs: 2 * 60 * 60,
                 auxpow_activation_height: None,
+                shielded_activation_height: None,
             },
             Network::Testnet => Self {
                 network,
@@ -57,6 +61,7 @@ impl ConsensusParams {
                 max_block_weight: 8_000_000,
                 max_future_drift_secs: 2 * 60 * 60,
                 auxpow_activation_height: None,
+                shielded_activation_height: None,
             },
             Network::Regtest => Self {
                 network,
@@ -69,6 +74,7 @@ impl ConsensusParams {
                 max_block_weight: 8_000_000,
                 max_future_drift_secs: 2 * 60 * 60,
                 auxpow_activation_height: Some(1),
+                shielded_activation_height: Some(1),
             },
         }
     }
@@ -84,5 +90,16 @@ impl ConsensusParams {
             return 0;
         }
         self.initial_block_subsidy >> halvings
+    }
+
+    /// Maximum total scheduled coin supply, used to bound signed shielded balances.
+    pub fn max_money_supply(&self) -> u64 {
+        let mut total = 0u64;
+        let mut subsidy = self.initial_block_subsidy;
+        while subsidy > 0 {
+            total = total.saturating_add(subsidy.saturating_mul(self.halving_interval));
+            subsidy >>= 1;
+        }
+        total
     }
 }
