@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+use subtle::ConstantTimeEq;
 use tib_crypto::{decode_address, Hash256};
 use tib_primitives::{Block, OutPoint, Transaction, UtxoEntry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,6 +66,23 @@ pub async fn start_rpc_server(
     bind_addr: &str,
     engine: Arc<NodeEngine>,
 ) -> std::io::Result<SocketAddr> {
+    start_rpc_server_with_token(bind_addr, engine, None).await
+}
+
+pub async fn start_rpc_server_with_token(
+    bind_addr: &str,
+    engine: Arc<NodeEngine>,
+    token: Option<String>,
+) -> std::io::Result<SocketAddr> {
+    if token
+        .as_deref()
+        .is_some_and(|value| !is_valid_bearer_token(value))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "RPC bearer token must contain only URL-safe token characters",
+        ));
+    }
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     info!(addr = %local_addr, "TIBCOIN JSON-RPC server started");
@@ -73,8 +92,10 @@ pub async fn start_rpc_server(
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let eng = engine.clone();
+                    let token = token.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_http_connection(stream, eng).await {
+                        if let Err(e) = handle_http_connection(stream, eng, token.as_deref()).await
+                        {
                             warn!(error = %e, "RPC connection error");
                         }
                     });
@@ -90,8 +111,45 @@ pub async fn start_rpc_server(
 async fn handle_http_connection(
     mut stream: TcpStream,
     engine: Arc<NodeEngine>,
+    token: Option<&str>,
 ) -> std::io::Result<()> {
-    let body = read_http_body(&mut stream).await?;
+    let (headers, body) =
+        match tokio::time::timeout(Duration::from_secs(10), read_http_request(&mut stream)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "RPC request timed out",
+                ))
+            }
+        };
+    if let Some(expected) = token {
+        let authorized = headers
+            .iter()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().strip_prefix("Bearer "))
+                    .flatten()
+            })
+            .is_some_and(|provided| {
+                provided.len() == expected.len()
+                    && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
+            });
+        if !authorized {
+            let response =
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(response).await?;
+            return Ok(());
+        }
+    }
+    if body.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RPC request body must not be empty",
+        ));
+    }
     let response = match serde_json::from_slice::<RpcRequest>(&body) {
         Ok(req) => dispatch_rpc(req, &engine).await,
         Err(e) => RpcResponse {
@@ -107,12 +165,7 @@ async fn handle_http_connection(
 
     let resp_bytes = serde_json::to_vec(&response).unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 200 OK
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         resp_bytes.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -121,7 +174,7 @@ Connection: close
     Ok(())
 }
 
-async fn read_http_body(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(Vec<String>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -144,7 +197,7 @@ async fn read_http_body(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
         if header_end > 0 {
             break header_end;
         }
-        if buf.len() > 64 * 1024 {
+        if buf.len() > 8 * 1024 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "HTTP headers too large",
@@ -153,22 +206,44 @@ async fn read_http_body(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     };
 
     let headers_str = String::from_utf8_lossy(&buf[..header_end]);
-    let content_len: usize = headers_str
-        .lines()
-        .find_map(|line| {
+    let lines: Vec<String> = headers_str.lines().map(str::to_owned).collect();
+    if lines.iter().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("transfer-encoding"))
+    }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transfer-encoded RPC bodies are unsupported",
+        ));
+    }
+    let content_length_headers: Vec<&str> = lines
+        .iter()
+        .filter_map(|line| {
             let (k, v) = line.split_once(':')?;
             if k.trim().eq_ignore_ascii_case("content-length") {
-                v.trim().parse::<usize>().ok()
+                Some(v.trim())
             } else {
                 None
             }
         })
-        .unwrap_or(0);
-
-    if content_len > 32 * 1024 * 1024 {
+        .collect();
+    if content_length_headers.len() != 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "RPC body too large",
+            "exactly one Content-Length header is required",
+        ));
+    }
+    let content_len = content_length_headers[0].parse::<usize>().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid Content-Length header",
+        )
+    })?;
+
+    if content_len > 2 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RPC body exceeds 2 MiB limit",
         ));
     }
 
@@ -178,12 +253,15 @@ async fn read_http_body(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
         let mut chunk = vec![0u8; remaining.min(65_536)];
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF before HTTP body completed",
+            ));
         }
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_len);
-    Ok(body)
+    Ok((lines, body))
 }
 
 async fn dispatch_rpc(req: RpcRequest, engine: &Arc<NodeEngine>) -> RpcResponse {
@@ -343,6 +421,18 @@ fn parse_pubkey_hash_or_address(input: &str, expected_hrp: &str) -> Result<Hash2
 
 /// Minimal async JSON-RPC 2.0 HTTP client shared by `tib-miner` and `tib-wallet`.
 pub async fn rpc_call(host_port: &str, method: &str, params: Value) -> Result<Value, String> {
+    rpc_call_with_token(host_port, method, params, None).await
+}
+
+pub async fn rpc_call_with_token(
+    host_port: &str,
+    method: &str,
+    params: Value,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    if token.is_some_and(|value| !is_valid_bearer_token(value)) {
+        return Err("RPC bearer token contains invalid characters".into());
+    }
     let addr = host_port
         .strip_prefix("http://")
         .unwrap_or(host_port)
@@ -355,14 +445,11 @@ pub async fn rpc_call(host_port: &str, method: &str, params: Value) -> Result<Va
         params,
     };
     let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+    let auth_header = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     let http = format!(
-        "POST / HTTP/1.1
-Host: {addr}
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-",
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
 
@@ -376,9 +463,18 @@ Connection: close
     stream.write_all(&body).await.map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
 
-    let resp_body = read_http_body(&mut stream)
-        .await
-        .map_err(|e| format!("failed reading RPC response: {e}"))?;
+    let (response_headers, resp_body) =
+        tokio::time::timeout(Duration::from_secs(10), read_http_request(&mut stream))
+            .await
+            .map_err(|_| "RPC response timed out".to_string())?
+            .map_err(|e| format!("failed reading RPC response: {e}"))?;
+    if let Some(status) = response_headers
+        .first()
+        .filter(|line| !line.contains(" 200 "))
+    {
+        return Err(format!("RPC HTTP error: {status}"));
+    }
+
     let resp: RpcResponse = serde_json::from_slice(&resp_body)
         .map_err(|e| format!("invalid RPC response JSON: {e}"))?;
     if let Some(err) = resp.error {
@@ -386,4 +482,43 @@ Connection: close
     }
     resp.result
         .ok_or_else(|| "RPC response missing result".into())
+}
+
+fn is_valid_bearer_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tib_primitives::Network;
+
+    #[tokio::test]
+    async fn rpc_rejects_requests_without_valid_bearer_token() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let engine =
+            NodeEngine::open(dir.path().join("chain.redb"), Network::Regtest).expect("node engine");
+        let addr =
+            start_rpc_server_with_token("127.0.0.1:0", engine, Some("expected-token".into()))
+                .await
+                .expect("RPC listener");
+        let endpoint = addr.to_string();
+
+        let unauthorized =
+            rpc_call_with_token(&endpoint, "getblockchaininfo", json!({}), None).await;
+        assert!(unauthorized.unwrap_err().contains("401 Unauthorized"));
+
+        let authorized = rpc_call_with_token(
+            &endpoint,
+            "getblockchaininfo",
+            json!({}),
+            Some("expected-token"),
+        )
+        .await
+        .expect("authorized RPC call");
+        assert_eq!(authorized["network"], "regtest");
+    }
 }

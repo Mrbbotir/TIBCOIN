@@ -1,7 +1,7 @@
 use clap::Parser;
 use std::path::PathBuf;
 use tib_network::P2pNode;
-use tib_node::{start_rpc_server, NodeEngine};
+use tib_node::{start_rpc_server_with_token, NodeEngine};
 use tib_primitives::Network;
 use tracing::info;
 
@@ -27,6 +27,10 @@ struct Cli {
     /// JSON-RPC HTTP listen address
     #[arg(long)]
     rpc_addr: Option<String>,
+
+    /// Optional JSON-RPC bearer token (or TIB_RPC_TOKEN)
+    #[arg(long)]
+    rpc_token: Option<String>,
 
     /// Bootstrap P2P peer addresses (repeatable: --peer 127.0.0.1:19333)
     #[arg(long = "peer")]
@@ -77,7 +81,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    start_rpc_server(&rpc_bind, engine).await?;
+    let rpc_token = cli
+        .rpc_token
+        .or_else(|| std::env::var("TIB_RPC_TOKEN").ok());
+    start_rpc_server_with_token(&rpc_bind, engine, rpc_token).await?;
 
     info!("TIBCOIN node running. Press Ctrl+C to shut down cleanly.");
     tokio::signal::ctrl_c().await?;

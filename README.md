@@ -40,24 +40,28 @@ cargo test --workspace
 
 ### 2. Create Two Post-Quantum ML-DSA-65 Wallets (Regtest)
 ```bash
+export TIB_WALLET_PASSPHRASE='replace-with-a-private-passphrase'
+export TIB_RPC_TOKEN='replace-with-a-long-random-token'
 cargo run --bin tib-wallet -- init --wallet alice.json --network regtest
 cargo run --bin tib-wallet -- init --wallet bob.json --network regtest
 ```
+Wallet files are encrypted with Argon2id and XChaCha20-Poly1305. Prefer an environment
+variable or secret manager over `--passphrase`, which can be visible in process listings.
 
 ### 3. Start Two Connected Full Nodes (Local P2P Network)
 Terminal 1 (Node A):
 ```bash
-cargo run --bin tib-node -- --network regtest --data-path ./data-a/chain.redb --p2p-addr 127.0.0.1:29333 --rpc-addr 127.0.0.1:29332
+cargo run --bin tib-node -- --network regtest --data-path ./data-a/chain.redb --p2p-addr 127.0.0.1:29333 --rpc-addr 127.0.0.1:29332 --rpc-token "$TIB_RPC_TOKEN"
 ```
 
 Terminal 2 (Node B connected to Node A):
 ```bash
-cargo run --bin tib-node -- --network regtest --data-path ./data-b/chain.redb --p2p-addr 127.0.0.1:29343 --rpc-addr 127.0.0.1:29342 --peer 127.0.0.1:29333
+cargo run --bin tib-node -- --network regtest --data-path ./data-b/chain.redb --p2p-addr 127.0.0.1:29343 --rpc-addr 127.0.0.1:29342 --rpc-token "$TIB_RPC_TOKEN" --peer 127.0.0.1:29333
 ```
 
 ### 4. Mine Blocks Publicly to Alice's Address
 ```bash
-cargo run --bin tib-miner -- --rpc-url 127.0.0.1:29332 --address <ALICE_RTIB1_ADDRESS> --threads 2 --max-blocks 5
+cargo run --bin tib-miner -- --rpc-url 127.0.0.1:29332 --rpc-token "$TIB_RPC_TOKEN" --address <ALICE_RTIB1_ADDRESS> --threads 2 --max-blocks 5
 ```
 
 ### 5. Check Balances & Send an ML-DSA-65 Signed Transaction
@@ -65,6 +69,10 @@ cargo run --bin tib-miner -- --rpc-url 127.0.0.1:29332 --address <ALICE_RTIB1_AD
 cargo run --bin tib-wallet -- balance --wallet alice.json --rpc-url 127.0.0.1:29332
 cargo run --bin tib-wallet -- send --wallet alice.json --to <BOB_RTIB1_ADDRESS> --amount 10.0 --fee 0.05 --rpc-url 127.0.0.1:29332
 ```
+The optional `--rpc-token` (or `TIB_RPC_TOKEN`) enables HTTP Bearer authentication on the
+node and is supported by both miner and wallet clients. RPC requests have read timeouts and
+a 2 MiB body limit; P2P limits connections to 32 peers by default and applies per-peer
+message rate limiting.
 Mine 1 more block to confirm Alice's transaction, then check Bob's balance on **Node B** (`127.0.0.1:29342`) to verify P2P propagation!
 
 ---

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tib_consensus::verify_native_pow;
-use tib_node::rpc_call;
+use tib_node::rpc_call_with_token;
 use tib_primitives::{Block, ConsensusProof, Nonce64};
 use tracing::{error, info, warn};
 
@@ -21,6 +21,10 @@ struct Cli {
     /// JSON-RPC endpoint of tib-node
     #[arg(long, default_value = "127.0.0.1:19332")]
     rpc_url: String,
+
+    /// Optional JSON-RPC bearer token (or TIB_RPC_TOKEN)
+    #[arg(long)]
+    rpc_token: Option<String>,
 
     /// Miner payout Bech32m address (e.g. ttib1... or tib1...)
     #[arg(long)]
@@ -45,6 +49,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let rpc_token = cli
+        .rpc_token
+        .or_else(|| std::env::var("TIB_RPC_TOKEN").ok());
     let threads = cli.threads.max(1);
     info!(
         rpc = %cli.rpc_url,
@@ -60,10 +67,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
-        let tpl_val = match rpc_call(
+        let tpl_val = match rpc_call_with_token(
             &cli.rpc_url,
             "getblocktemplate",
             json!({ "miner_address": cli.address }),
+            rpc_token.as_deref(),
         )
         .await
         {
@@ -137,7 +145,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(nonce) = winning_nonce {
             block.header.consensus_proof = ConsensusProof::NativePow { nonce };
             let block_hash = block.hash();
-            match rpc_call(&cli.rpc_url, "submitblock", serde_json::to_value(&block)?).await {
+            match rpc_call_with_token(
+                &cli.rpc_url,
+                "submitblock",
+                serde_json::to_value(&block)?,
+                rpc_token.as_deref(),
+            )
+            .await
+            {
                 Ok(resp) => {
                     mined_count += 1;
                     info!(

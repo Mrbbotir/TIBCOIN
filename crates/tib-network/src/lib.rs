@@ -10,9 +10,27 @@ pub mod protocol;
 
 pub use protocol::{P2pMessage, MAX_FRAME_LEN, PROTOCOL_VERSION};
 
+const DEFAULT_MAX_PEERS: usize = 32;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const PEER_RATE_WINDOW: Duration = Duration::from_secs(10);
+const PEER_RATE_LIMIT: u32 = 100;
+const PEER_BAN_SCORE_LIMIT: u8 = 3;
+
+fn has_peer_capacity(current: usize, maximum: usize) -> bool {
+    current < maximum
+}
+
+fn peer_rate_key(remote: &str) -> String {
+    remote
+        .parse::<SocketAddr>()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| remote.to_owned())
+}
+
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tib_crypto::Hash256;
 use tib_primitives::{Block, Network, Transaction};
@@ -34,6 +52,51 @@ pub enum NetworkError {
 
     #[error("handshake failed: {0}")]
     HandshakeFailed(String),
+}
+
+struct PeerRate {
+    window_started: Instant,
+    messages: u32,
+    ban_score: u8,
+}
+
+enum RateDecision {
+    Allow,
+    Limit,
+    Ban,
+}
+
+impl PeerRate {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_started: now,
+            messages: 0,
+            ban_score: 0,
+        }
+    }
+
+    fn allow_message(&mut self, now: Instant) -> RateDecision {
+        if now.duration_since(self.window_started) >= PEER_RATE_WINDOW {
+            self.window_started = now;
+            self.messages = 0;
+        }
+        self.messages += 1;
+        if self.messages <= PEER_RATE_LIMIT {
+            return RateDecision::Allow;
+        }
+        if self.messages == PEER_RATE_LIMIT + 1 {
+            self.ban_score = self.ban_score.saturating_add(1);
+        }
+        if self.banned() {
+            RateDecision::Ban
+        } else {
+            RateDecision::Limit
+        }
+    }
+
+    fn banned(&self) -> bool {
+        self.ban_score >= PEER_BAN_SCORE_LIMIT
+    }
 }
 
 /// Callbacks provided by the node engine to handle incoming P2P events and serve chain data.
@@ -65,17 +128,30 @@ pub struct P2pNode {
     peers: Arc<RwLock<HashMap<String, PeerHandle>>>,
     seen_blocks: Arc<RwLock<HashSet<Hash256>>>,
     seen_txs: Arc<RwLock<HashSet<Hash256>>>,
+    peer_rates: Arc<RwLock<HashMap<String, PeerRate>>>,
+    max_peers: usize,
     chain: Arc<dyn ChainService>,
 }
 
 impl P2pNode {
     pub fn new(network: Network, listen_addr: String, chain: Arc<dyn ChainService>) -> Self {
+        Self::new_with_max_peers(network, listen_addr, chain, DEFAULT_MAX_PEERS)
+    }
+
+    pub fn new_with_max_peers(
+        network: Network,
+        listen_addr: String,
+        chain: Arc<dyn ChainService>,
+        max_peers: usize,
+    ) -> Self {
         Self {
             network,
             listen_addr: Arc::new(RwLock::new(listen_addr)),
             peers: Arc::new(RwLock::new(HashMap::new())),
             seen_blocks: Arc::new(RwLock::new(HashSet::new())),
             seen_txs: Arc::new(RwLock::new(HashSet::new())),
+            peer_rates: Arc::new(RwLock::new(HashMap::new())),
+            max_peers,
             chain,
         }
     }
@@ -203,6 +279,23 @@ impl P2pNode {
         mut stream: TcpStream,
         remote_label: String,
     ) -> Result<(), NetworkError> {
+        let rate_key = peer_rate_key(&remote_label);
+        {
+            let rates = self.peer_rates.read().await;
+            if rates.get(&rate_key).is_some_and(PeerRate::banned) {
+                return Err(NetworkError::HandshakeFailed(
+                    "peer exceeded the message-rate ban score".into(),
+                ));
+            }
+        }
+        {
+            let peers = self.peers.read().await;
+            if !has_peer_capacity(peers.len(), self.max_peers) {
+                return Err(NetworkError::HandshakeFailed(
+                    "maximum peer count reached".into(),
+                ));
+            }
+        }
         let (my_height, my_hash) = self.chain.best_tip();
         let my_listen = {
             let listen_addr = self.listen_addr.read().await;
@@ -218,9 +311,17 @@ impl P2pNode {
             best_height: my_height,
             best_hash: my_hash,
         };
-        write_frame(&mut stream, &hello).await?;
-
-        let peer_hello = read_frame(&mut stream).await?;
+        let peer_hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            write_frame(&mut stream, &hello).await?;
+            read_frame(&mut stream).await
+        })
+        .await
+        .map_err(|_| {
+            NetworkError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "P2P handshake timed out",
+            ))
+        })??;
         let (peer_listen, peer_height) = match peer_hello {
             P2pMessage::Hello {
                 magic,
@@ -250,14 +351,25 @@ impl P2pNode {
         };
 
         let peer_key = if peer_listen.is_empty() {
-            remote_label
+            remote_label.clone()
         } else {
             peer_listen.clone()
         };
 
         let (tx_out, mut rx_out) = mpsc::channel::<P2pMessage>(128);
         {
-            self.peers.write().await.insert(
+            let mut peers = self.peers.write().await;
+            if peers.contains_key(&peer_key) {
+                return Err(NetworkError::HandshakeFailed(
+                    "peer is already connected".into(),
+                ));
+            }
+            if !has_peer_capacity(peers.len(), self.max_peers) {
+                return Err(NetworkError::HandshakeFailed(
+                    "maximum peer count reached".into(),
+                ));
+            }
+            peers.insert(
                 peer_key.clone(),
                 PeerHandle {
                     listen_addr: peer_key.clone(),
@@ -266,6 +378,11 @@ impl P2pNode {
                 },
             );
         }
+        self.peer_rates
+            .write()
+            .await
+            .entry(rate_key.clone())
+            .or_insert_with(|| PeerRate::new(Instant::now()));
         info!(peer = %peer_key, peer_height, "P2P peer connected");
 
         // Trigger Initial Block Download if peer has a longer chain.
@@ -292,6 +409,22 @@ impl P2pNode {
         let read_res = loop {
             match read_frame(&mut reader).await {
                 Ok(msg) => {
+                    let rate_decision = {
+                        let mut rates = self.peer_rates.write().await;
+                        rates
+                            .entry(rate_key.clone())
+                            .or_insert_with(|| PeerRate::new(Instant::now()))
+                            .allow_message(Instant::now())
+                    };
+                    match rate_decision {
+                        RateDecision::Allow => {}
+                        RateDecision::Limit => continue,
+                        RateDecision::Ban => {
+                            break Err(NetworkError::HandshakeFailed(
+                                "peer exceeded the message-rate ban score".into(),
+                            ));
+                        }
+                    }
                     self.handle_message(&peer_key, &tx_out, msg).await;
                 }
                 Err(e) => break Err(e),
@@ -468,4 +601,114 @@ async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<P2pMessag
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     Ok(bincode::deserialize(&buf)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tib_crypto::Hash256;
+
+    struct EmptyChain;
+
+    impl ChainService for EmptyChain {
+        fn best_tip(&self) -> (u64, Hash256) {
+            (0, Hash256::ZERO)
+        }
+
+        fn get_block(&self, _: &Hash256) -> Option<Block> {
+            None
+        }
+
+        fn get_blocks_from_height(&self, _: u64, _: u32) -> Vec<Block> {
+            Vec::new()
+        }
+
+        fn on_received_block(&self, _: Block) -> bool {
+            false
+        }
+
+        fn on_received_tx(&self, _: Transaction) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn max_peer_limit_rejects_additional_connections() {
+        let chain: Arc<dyn ChainService> = Arc::new(EmptyChain);
+        let first =
+            P2pNode::new_with_max_peers(Network::Regtest, "127.0.0.1:0".into(), chain.clone(), 1);
+        let first_addr = first
+            .start_listener("127.0.0.1:0")
+            .await
+            .expect("first listener");
+        let second = P2pNode::new(Network::Regtest, "127.0.0.1:0".into(), chain.clone());
+        second
+            .start_listener("127.0.0.1:0")
+            .await
+            .expect("second listener");
+        second
+            .connect_peer(first_addr.to_string())
+            .await
+            .expect("first peer connection request");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while first.connected_peers().await.len() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first peer should connect");
+
+        let third = P2pNode::new(Network::Regtest, "127.0.0.1:0".into(), chain);
+        third
+            .start_listener("127.0.0.1:0")
+            .await
+            .expect("third listener");
+        third
+            .connect_peer(first_addr.to_string())
+            .await
+            .expect("second peer connection request");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(first.connected_peers().await.len(), 1);
+    }
+
+    #[test]
+    fn repeated_message_floods_reach_ban_score() {
+        let start = Instant::now();
+        let mut rate = PeerRate::new(start);
+        for _ in 0..PEER_RATE_LIMIT {
+            assert!(matches!(rate.allow_message(start), RateDecision::Allow));
+        }
+        assert!(matches!(rate.allow_message(start), RateDecision::Limit));
+        assert_eq!(rate.ban_score, 1);
+
+        let second_window = start + PEER_RATE_WINDOW;
+        for _ in 0..=PEER_RATE_LIMIT {
+            let decision = rate.allow_message(second_window);
+            if matches!(decision, RateDecision::Ban) {
+                panic!("peer was banned too early");
+            }
+        }
+        assert_eq!(rate.ban_score, 2);
+
+        let third_window = second_window + PEER_RATE_WINDOW;
+        for _ in 0..PEER_RATE_LIMIT {
+            assert!(matches!(
+                rate.allow_message(third_window),
+                RateDecision::Allow
+            ));
+        }
+        assert!(matches!(
+            rate.allow_message(third_window),
+            RateDecision::Ban
+        ));
+        assert!(rate.banned());
+    }
+
+    #[test]
+    fn rate_limit_key_groups_socket_ports_by_peer_ip() {
+        assert_eq!(peer_rate_key("192.0.2.1:1000"), "192.0.2.1");
+        assert_eq!(peer_rate_key("192.0.2.1:2000"), "192.0.2.1");
+        assert_eq!(peer_rate_key("peer.example:9000"), "peer.example:9000");
+    }
 }

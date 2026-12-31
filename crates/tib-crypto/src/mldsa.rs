@@ -4,6 +4,7 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+use zeroize::{Zeroize, Zeroizing};
 
 /// NIST FIPS 204 ML-DSA-65 parameter sizes (Security Category 3).
 pub const ML_DSA_PK_LEN: usize = ml_dsa_65::PK_LEN;
@@ -76,7 +77,7 @@ impl MlDsaPublicKey {
 }
 
 impl MlDsaSecretKey {
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, CryptoError> {
+    pub fn from_bytes(mut bytes: Vec<u8>) -> Result<Self, CryptoError> {
         if bytes.len() != ML_DSA_SK_LEN {
             return Err(CryptoError::InvalidSecretKey(format!(
                 "expected {} bytes, got {}",
@@ -84,10 +85,12 @@ impl MlDsaSecretKey {
                 bytes.len()
             )));
         }
-        let mut arr = [0u8; ML_DSA_SK_LEN];
+        let mut arr = Zeroizing::new([0u8; ML_DSA_SK_LEN]);
         arr.copy_from_slice(&bytes);
-        let _ = ml_dsa_65::PrivateKey::try_from_bytes(arr)
-            .map_err(|e| CryptoError::InvalidSecretKey(e.to_string()))?;
+        if let Err(e) = ml_dsa_65::PrivateKey::try_from_bytes(*arr) {
+            bytes.zeroize();
+            return Err(CryptoError::InvalidSecretKey(e.to_string()));
+        }
         Ok(Self(bytes))
     }
 
@@ -97,9 +100,9 @@ impl MlDsaSecretKey {
 
     /// Signs `message` with domain separation `context` using FIPS 204 ML-DSA-65.
     pub fn sign(&self, message: &[u8], context: &[u8]) -> Result<MlDsaSignature, CryptoError> {
-        let mut sk_arr = [0u8; ML_DSA_SK_LEN];
+        let mut sk_arr = Zeroizing::new([0u8; ML_DSA_SK_LEN]);
         sk_arr.copy_from_slice(&self.0);
-        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_arr)
             .map_err(|e| CryptoError::InvalidSecretKey(e.to_string()))?;
         let sig = sk
             .try_sign(message, context)
@@ -157,6 +160,12 @@ impl fmt::Debug for MlDsaPublicKey {
 impl fmt::Debug for MlDsaSecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MlDsaSecretKey([REDACTED])")
+    }
+}
+
+impl Drop for MlDsaSecretKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
