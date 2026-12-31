@@ -1,0 +1,23 @@
+[Unit]
+Description=TIBCOIN full node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tibcoin
+Group=tibcoin
+EnvironmentFile=/etc/tibcoin/tib-node.env
+ExecStart=/usr/local/bin/tib-node --network testnet --data-path /var/lib/tibcoin/chain.redb --p2p-addr 0.0.0.0:19333 --rpc-addr 127.0.0.1:19332 --rpc-token ${TIB_RPC_TOKEN}
+Restart=on-failure
+RestartSec=5
+StateDirectory=tibcoin
+StateDirectoryMode=0750
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tibcoin
+
+[Install]
+WantedBy=multi-user.target

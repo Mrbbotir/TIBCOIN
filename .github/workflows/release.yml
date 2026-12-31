@@ -1,0 +1,34 @@
+name: TIBCOIN Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --release -p tib-node -p tib-miner -p tib-wallet --bins
+      - name: Package binaries and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/tib-node target/release/tib-miner target/release/tib-wallet dist/
+          archive="tibcoin-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          (
+            cd dist
+            tar -czf "${archive}" tib-node tib-miner tib-wallet
+            sha256sum tib-node tib-miner tib-wallet "${archive}" > SHA256SUMS
+          )
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/tib-node dist/tib-miner dist/tib-wallet dist/*.tar.gz dist/SHA256SUMS --generate-notes

@@ -1,0 +1,90 @@
+services:
+  node1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command:
+      - --network
+      - testnet
+      - --data-path
+      - /var/lib/tibcoin/chain.redb
+      - --p2p-addr
+      - 0.0.0.0:19333
+      - --rpc-addr
+      - 0.0.0.0:19332
+    environment:
+      TIB_RPC_TOKEN: ${TIB_RPC_TOKEN:?Set a long random TIB_RPC_TOKEN}
+    ports:
+      - "19333:19333/tcp"
+    volumes:
+      - node1-data:/var/lib/tibcoin
+    restart: unless-stopped
+
+  node2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command:
+      - --network
+      - testnet
+      - --data-path
+      - /var/lib/tibcoin/chain.redb
+      - --p2p-addr
+      - 0.0.0.0:19333
+      - --rpc-addr
+      - 0.0.0.0:19332
+      - --peer
+      - node1:19333
+    environment:
+      TIB_RPC_TOKEN: ${TIB_RPC_TOKEN:?Set a long random TIB_RPC_TOKEN}
+    volumes:
+      - node2-data:/var/lib/tibcoin
+    depends_on:
+      - node1
+    restart: unless-stopped
+
+  node3:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command:
+      - --network
+      - testnet
+      - --data-path
+      - /var/lib/tibcoin/chain.redb
+      - --p2p-addr
+      - 0.0.0.0:19333
+      - --rpc-addr
+      - 0.0.0.0:19332
+      - --peer
+      - node1:19333
+    environment:
+      TIB_RPC_TOKEN: ${TIB_RPC_TOKEN:?Set a long random TIB_RPC_TOKEN}
+    volumes:
+      - node3-data:/var/lib/tibcoin
+    depends_on:
+      - node1
+    restart: unless-stopped
+
+  miner:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    entrypoint: ["tib-miner"]
+    command:
+      - --rpc-url
+      - node1:19332
+      - --address
+      - ${MINER_ADDRESS:?Set MINER_ADDRESS to a testnet address}
+      - --threads
+      - ${MINER_THREADS:-2}
+    environment:
+      TIB_RPC_TOKEN: ${TIB_RPC_TOKEN:?Set a long random TIB_RPC_TOKEN}
+    depends_on:
+      - node1
+    restart: unless-stopped
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
