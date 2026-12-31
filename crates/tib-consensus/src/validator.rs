@@ -1,11 +1,12 @@
-use crate::difficulty::{median_time_past, next_target_lwma};
+use crate::difficulty::median_time_past;
 use crate::error::ConsensusError;
 use crate::params::ConsensusParams;
 use crate::pow::{verify_header_pow, QtcExternalVerifier};
 use std::collections::{HashMap, HashSet};
 use tib_crypto::TIB_TX_SIGN_CONTEXT;
 use tib_primitives::{
-    Block, BlockHeader, OutPoint, Transaction, UtxoEntry, BLOCK_VERSION_V1, TX_VERSION_V1,
+    Block, BlockHeader, ConsensusProof, OutPoint, Transaction, UtxoEntry, BLOCK_VERSION_V1,
+    TX_VERSION_V1,
 };
 
 /// Read-only UTXO lookup abstraction used by consensus validation and mempool.
@@ -71,7 +72,9 @@ pub fn validate_header(
         });
     }
 
-    let expected_target = next_target_lwma(params, recent_headers);
+    let auxpow = matches!(header.consensus_proof, ConsensusProof::QtcAuxPow(_));
+    let expected_target =
+        crate::difficulty::next_target_lwma_for_proof(params, recent_headers, Some(auxpow));
     if header.target != expected_target {
         return Err(ConsensusError::InvalidTarget {
             expected: expected_target.to_hex(),

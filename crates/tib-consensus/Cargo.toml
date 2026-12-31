@@ -5,7 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+memory-db.workspace = true
+parity-scale-codec.workspace = true
+primitive-types.workspace = true
+qp-header.workspace = true
+qpow-math.workspace = true
 serde.workspace = true
+sp-core.workspace = true
+sp-runtime.workspace = true
+sp-trie.workspace = true
 thiserror.workspace = true
 tib-crypto.workspace = true
 tib-primitives.workspace = true

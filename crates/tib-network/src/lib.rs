@@ -133,19 +133,17 @@ impl P2pNode {
                 .build()
                 .expect("failed to create P2P connection runtime");
             runtime.block_on(async move {
-                let stream = match TcpStream::connect(&peer_addr).await {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        debug!(peer = %peer_addr, error = %error, "outbound P2P connection failed");
-                        return;
-                    }
-                };
-                if let Err(e) = node.handle_connection(stream, peer_addr.clone()).await {
-                    debug!(peer = %peer_addr, error = %e, "outbound peer closed");
+                if let Err(error) = node.connect_peer_inner(peer_addr.clone()).await {
+                    debug!(peer = %peer_addr, error = %error, "outbound P2P connection failed");
                 }
             });
         });
         Ok(())
+    }
+
+    async fn connect_peer_inner(&self, peer_addr: String) -> Result<(), NetworkError> {
+        let stream = TcpStream::connect(&peer_addr).await?;
+        self.handle_connection(stream, peer_addr.clone()).await
     }
 
     pub async fn connected_peers(&self) -> Vec<PeerSummary> {
@@ -331,15 +329,7 @@ impl P2pNode {
             P2pMessage::Peers(addrs) => {
                 for addr in addrs {
                     let node = self.clone();
-                    std::thread::spawn(move || {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .expect("failed to create P2P discovery runtime");
-                        runtime.block_on(async move {
-                            let _ = node.connect_peer(addr).await;
-                        });
-                    });
+                    let _ = node.connect_peer(addr).await;
                 }
             }
             P2pMessage::InvBlock { hash, .. } => {

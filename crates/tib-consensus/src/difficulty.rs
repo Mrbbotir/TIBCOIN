@@ -1,5 +1,5 @@
 use crate::params::ConsensusParams;
-use tib_primitives::{BlockHeader, U256};
+use tib_primitives::{BlockHeader, ConsensusProof, U256};
 
 /// Computes the next block target using **LWMA (Linearly Weighted Moving Average)**,
 /// giving recent blocks higher weight to respond smoothly to hashrate swings while
@@ -7,6 +7,29 @@ use tib_primitives::{BlockHeader, U256};
 ///
 /// `recent_headers` must be ordered from oldest to newest and end at the parent block.
 pub fn next_target_lwma(params: &ConsensusParams, recent_headers: &[BlockHeader]) -> U256 {
+    next_target_lwma_for_proof(params, recent_headers, None)
+}
+
+/// Computes an independent LWMA target for one proof mode.
+///
+/// `proof_kind` filters history so NativePoW and QtcAuxPow maintain separate
+/// difficulty schedules rather than sharing one target.
+pub fn next_target_lwma_for_proof(
+    params: &ConsensusParams,
+    recent_headers: &[BlockHeader],
+    proof_kind: Option<bool>,
+) -> U256 {
+    let filtered: Vec<&BlockHeader> = match proof_kind {
+        Some(auxpow) => recent_headers
+            .iter()
+            .filter(|header| {
+                matches!(header.consensus_proof, ConsensusProof::QtcAuxPow(_)) == auxpow
+            })
+            .collect(),
+        None => recent_headers.iter().collect(),
+    };
+
+    let recent_headers: Vec<BlockHeader> = filtered.into_iter().cloned().collect();
     let n = params.lwma_window;
     if recent_headers.len() <= n {
         return params.max_target;

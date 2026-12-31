@@ -5,9 +5,10 @@ pub mod difficulty;
 pub mod error;
 pub mod params;
 pub mod pow;
+mod qtc;
 pub mod validator;
 
-pub use difficulty::{median_time_past, next_target_lwma};
+pub use difficulty::{median_time_past, next_target_lwma, next_target_lwma_for_proof};
 pub use error::ConsensusError;
 pub use params::ConsensusParams;
 pub use pow::{
@@ -15,6 +16,7 @@ pub use pow::{
     verify_native_pow, verify_qtc_auxpow, AuxPowCommitment, QtcExternalVerifier,
     MAX_AUXPOW_PROOF_BYTES, TIB_AUXPOW_MAGIC,
 };
+pub use qtc::QuantusVerifier;
 pub use validator::{
     validate_block, validate_header, validate_transaction, UtxoView, ValidatedBlock, ValidatedTx,
 };
